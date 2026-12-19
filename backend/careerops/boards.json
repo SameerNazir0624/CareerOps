@@ -1,0 +1,29 @@
+{
+  "boards": [
+    {
+      "provider": "greenhouse",
+      "board_id": "stripe",
+      "company": "Stripe",
+      "website": "https://stripe.com",
+      "careers_url": "https://stripe.com/careers",
+      "identifier_source_url": "https://stripe.com/careers"
+    },
+    {
+      "provider": "ashby",
+      "board_id": "replit",
+      "company": "Replit",
+      "website": "https://replit.com",
+      "careers_url": "https://replit.com/careers",
+      "identifier_source_url": "https://jobs.ashbyhq.com/replit"
+    },
+    {
+      "provider": "lever",
+      "board_id": "whereby",
+      "region": "global",
+      "company": "Whereby",
+      "website": "https://whereby.com",
+      "careers_url": "https://whereby.com/information/careers/",
+      "identifier_source_url": "https://jobs.lever.co/whereby"
+    }
+  ]
+}

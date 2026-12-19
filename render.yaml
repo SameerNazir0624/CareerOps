@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: careerops-api
+    runtime: python
+    plan: free
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: PYTHONPATH=backend python -c "from careerops.db import migrate; migrate()" && uvicorn careerops.main:app --app-dir backend --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/ready
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: CAREEROPS_ENV
+        value: production
+      - key: CAREEROPS_SEED_FIXTURES
+        value: "false"
+      - key: DATABASE_URL
+        sync: false
+      - key: CAREEROPS_ACCESS_PASSWORD_HASH
+        sync: false
+      - key: CAREEROPS_SESSION_SECRET
+        generateValue: true
+      - key: CAREEROPS_CORS_ORIGINS
+        sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false

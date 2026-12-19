@@ -1,0 +1,101 @@
+{
+  "verified_at": "2026-12-19T00:00:00+00:00",
+  "employers": [
+    {
+      "name": "Infosys",
+      "career_url": "https://career.infosys.com/",
+      "provider": null,
+      "board_id": null,
+      "source_type": "official_career_site",
+      "source_url": "https://www.infosys.com/careers/apply.html",
+      "source_provenance": "Infosys Careers links to the official career.infosys.com opportunities portal. Its /robots.txt returned an application page rather than a robots policy during verification, so automated fetch permission and any public ATS identifier remain unverified.",
+      "integration_status": "policy_unverified",
+      "enabled": false,
+      "registry_group": "target"
+    },
+    {
+      "name": "JPMorganChase",
+      "career_url": "https://www.jpmorganchase.com/careers",
+      "provider": "Oracle Recruiting Cloud",
+      "board_id": "CX_1001",
+      "source_type": "official_candidate_experience_site",
+      "source_url": "https://www.jpmorganchase.com/careers",
+      "source_provenance": "The official JPMorganChase Careers page links to jpmc.fa.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1001/jobs. Requesting the public host robots.txt returned HTTP 403 WAF block; no automated integration was attempted.",
+      "integration_status": "blocked_by_employer_waf",
+      "enabled": false,
+      "registry_group": "target"
+    },
+    {
+      "name": "Deloitte",
+      "career_url": "https://apply.deloitte.com/careers",
+      "provider": "Avature (careers portal evidence)",
+      "board_id": null,
+      "source_type": "robots_allowed_career_path",
+      "source_url": "https://apply.deloitte.com/robots.txt",
+      "source_provenance": "Deloitte's official job search and application FAQ identifies apply.deloitte.com as its trusted job site. The host robots.txt allows /careers and lists an Avature-hosted sitemap. The public sitemap request returned HTTP 200 with an empty body in this check, so no vacancy feed is enabled.",
+      "integration_status": "permitted_path_feed_unavailable",
+      "enabled": false,
+      "registry_group": "target"
+    },
+    {
+      "name": "Cognizant",
+      "career_url": "https://careers.cognizant.com/india-en/jobs/",
+      "provider": "Taleo (candidate portal only)",
+      "board_id": null,
+      "source_type": "official_career_site",
+      "source_url": "https://careers.cognizant.com/india-en/pathways-to-cognizant/how-we-hire/",
+      "source_provenance": "The official Cognizant hiring page links to its job search and a cognizant.taleo.net candidate portal, and its robots.txt allows the careers host. The allowed job search page returned HTTP 403 with a bot challenge; it was not bypassed. The exact ATS serving vacancy records is unverified.",
+      "integration_status": "blocked_by_employer_waf",
+      "enabled": false,
+      "registry_group": "target"
+    },
+    {
+      "name": "Capgemini",
+      "career_url": "https://www.capgemini.com/careers/join-capgemini/job-search/",
+      "provider": null,
+      "board_id": null,
+      "source_type": "robots_allowed_official_career_site",
+      "source_url": "https://jobs.capgemini.com/robots.txt",
+      "source_provenance": "Capgemini's official job-search page lists live vacancies and links to jobs.capgemini.com. The official jobs host robots.txt allows general paths but disallows application-related paths. The public listing HTML returned a client-rendered shell without job records; no undocumented API was used.",
+      "integration_status": "no_documented_public_feed",
+      "enabled": false,
+      "registry_group": "target"
+    },
+    {
+      "name": "Stripe",
+      "career_url": "https://stripe.com/careers",
+      "provider": "Greenhouse",
+      "board_id": "stripe",
+      "source_type": "official_ats_public_api",
+      "source_url": "https://stripe.com/careers",
+      "source_provenance": "The employer careers page and its public Greenhouse board token were verified in the previous live validation run.",
+      "integration_status": "verified_live_api",
+      "enabled": true,
+      "registry_group": "integration_example"
+    },
+    {
+      "name": "Replit",
+      "career_url": "https://replit.com/careers",
+      "provider": "Ashby",
+      "board_id": "replit",
+      "source_type": "official_ats_public_api",
+      "source_url": "https://jobs.ashbyhq.com/replit",
+      "source_provenance": "The employer careers page links to its public Ashby job board; this board returned real records in the previous live validation run.",
+      "integration_status": "verified_live_api",
+      "enabled": true,
+      "registry_group": "integration_example"
+    },
+    {
+      "name": "Whereby",
+      "career_url": "https://whereby.com/information/careers/",
+      "provider": "Lever",
+      "board_id": "whereby",
+      "source_type": "official_ats_public_api",
+      "source_url": "https://jobs.lever.co/whereby",
+      "source_provenance": "Whereby's careers page links to its Lever jobs board; the board returned a valid empty listing in the previous live validation run.",
+      "integration_status": "verified_live_api",
+      "enabled": true,
+      "registry_group": "integration_example"
+    }
+  ]
+}

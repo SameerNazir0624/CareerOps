@@ -221,3 +221,75 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# CareerOps local development
+node_modules/
+frontend/dist/
+frontend/*.tsbuildinfo
+backend/.pytest-tmp/
+backend/tests/.test-*.sqlite3*
+backend/careerops.sqlite3*
+
+# Local environment files: keep the safe template, ignore private variants.
+.env
+.env.*
+!.env.example
+
+# Private keys, certificates, and local credential bundles.
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.der
+*.jks
+*.keystore
+
+# Local databases, exports, backups, and transaction journals.
+*.sqlite
+*.sqlite3
+*.db
+*.db-*
+*.bak
+*.backup
+*.dump
+*.sqlite-journal
+*.sqlite3-journal
+
+# Logs, scratch files, and temporary output.
+*.log
+logs/
+*.tmp
+*.temp
+tmp/
+temp/
+
+# Python environments and test/build artifacts.
+.venv/
+venv/
+env/
+__pycache__/
+.pytest_cache/
+.pytest-temp-run/
+.coverage*
+coverage/
+test-results/
+playwright-report/
+*.tsbuildinfo
+
+# Private candidate documents and local career audit artifacts.
+*.pdf
+*.doc
+*.docx
+docs/agent-capability-audit.md
+docs/live-validation.md
+docs/live-validation-*.json
+
+# Local credential stores.
+.aws/
+.ssh/
+.netrc
+.npmrc
+credentials.json
+service-account*.json
