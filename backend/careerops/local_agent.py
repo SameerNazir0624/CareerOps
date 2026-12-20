@@ -102,12 +102,22 @@ def main() -> None:
             if ex.status_code != 200:
                 raise SystemExit(f"Pairing exchange failed (HTTP {ex.status_code})")
             token = ex.json()["device_token"]
-            print(f"Paired device_id={ex.json()['device_id']}. Store device token securely.")
+            print(f"Paired device_id={ex.json()['device_id']}. Store device token securely.", flush=True)
         if not token:
             raise SystemExit("Provide --device-token or --pair-code.")
+        print(f"Local agent polling {base} every {args.interval}s...", flush=True)
         while True:
-            handled = process_one_local_task(client, token)
-            if not handled:
+            try:
+                handled = process_one_local_task(client, token)
+                if handled:
+                    print(f"Completed task_id={handled['task_id']} status={handled['result']['status']}", flush=True)
+                else:
+                    time.sleep(args.interval)
+            except (httpx.HTTPError, RuntimeError) as exc:
+                msg = str(exc)
+                if "HTTP 401" in msg or "HTTP 403" in msg:
+                    raise SystemExit(f"Local agent stopped: {msg}")
+                print(f"Transient polling error: {msg}; retrying in {args.interval}s", flush=True)
                 time.sleep(args.interval)
 
 

@@ -10,6 +10,14 @@ const apiOrigin = (() => {
 
 const stamp = (value?: string | null) => (value ? new Date(value).toLocaleString() : 'Never');
 
+const isDeviceOnline = (d: LocalDevice): boolean => {
+  if (d.revoked) return false;
+  if (typeof d.online === 'boolean') return d.online;
+  if (!d.last_seen_at) return false;
+  const ts = Date.parse(d.last_seen_at);
+  return Number.isFinite(ts) && Date.now() - ts < 5 * 60 * 1000;
+};
+
 export default function LocalAgentSettings() {
   const [devices, setDevices] = useState<LocalDevice[]>([]);
   const [loading, setLoading] = useState(true);
@@ -20,8 +28,8 @@ export default function LocalAgentSettings() {
   const [pairing, setPairing] = useState<LocalPairingCode | null>(null);
   const [copied, setCopied] = useState<'code' | 'cmd' | null>(null);
 
-  const loadDevices = useCallback(async () => {
-    setLoading(true);
+  const loadDevices = useCallback(async (silent = false) => {
+    if (!silent) setLoading(true);
     setError('');
     try {
       const res = await api.localDevices();
@@ -29,16 +37,20 @@ export default function LocalAgentSettings() {
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load Local Agent devices.');
     } finally {
-      setLoading(false);
+      if (!silent) setLoading(false);
     }
   }, []);
 
   useEffect(() => {
     void loadDevices();
+    const timer = window.setInterval(() => {
+      void loadDevices(true);
+    }, 10000);
+    return () => window.clearInterval(timer);
   }, [loadDevices]);
 
   const activeDevices = devices.filter(d => !d.revoked);
-  const onlineDevice = activeDevices.find(d => d.online);
+  const onlineDevice = activeDevices.find(isDeviceOnline);
   const latestDevice = activeDevices[0] ?? devices[0] ?? null;
 
   const statusLabel = error
@@ -295,8 +307,8 @@ export default function LocalAgentSettings() {
                 <div className="knowledge-doc-info">
                   <b>
                     {device.device_name}{' '}
-                    <span className={`device-badge ${device.revoked ? 'revoked' : device.online ? 'online' : 'offline'}`}>
-                      {device.revoked ? 'Revoked' : device.online ? 'Online' : 'Offline'}
+                    <span className={`device-badge ${device.revoked ? 'revoked' : isDeviceOnline(device) ? 'online' : 'offline'}`}>
+                      {device.revoked ? 'Revoked' : isDeviceOnline(device) ? 'Online' : 'Offline'}
                     </span>
                   </b>
                   <small>Scopes: {device.scopes}</small>
