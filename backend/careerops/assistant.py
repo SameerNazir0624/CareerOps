@@ -8,6 +8,7 @@ import re
 from sqlalchemy import text
 
 from .db import session
+from .eligibility import evaluate_job, fact_map
 
 MAX_CONTEXT_CHARS = 18_000
 MAX_HISTORY_MESSAGES = 8
@@ -47,9 +48,14 @@ def build_context(question: str | None = None, owner_id: str = "local-developmen
             FROM candidate_facts WHERE profile_id=1 AND fact_key IN
             ('target_roles','preferred_locations','years_experience','skills') ORDER BY fact_key LIMIT 10""")).mappings().all()
         jobs = db.execute(text("""SELECT j.id,j.title,c.name AS company,j.location,j.status,j.saved,j.source_kind,j.source_provider,
-            m.score,substr(m.explanation,1,500) AS explanation FROM jobs j JOIN companies c ON c.id=j.company_id
+            substr(j.description,1,900) AS description,m.score,substr(m.explanation,1,500) AS explanation FROM jobs j JOIN companies c ON c.id=j.company_id
             LEFT JOIN job_matches m ON m.job_id=j.id WHERE j.status='open' AND j.dismissed=FALSE
-            ORDER BY j.saved DESC,j.posted_at DESC,j.id DESC LIMIT 12""")).mappings().all()
+            ORDER BY j.saved DESC,j.posted_at DESC,j.id DESC LIMIT 8""")).mappings().all()
+        manual_jobs = db.execute(text("""SELECT -id AS id,title,company,location,'open' AS status,saved,'user_provided' AS source_kind,
+            CASE WHEN source_kind='manual_official_url' THEN 'manual_official_url' ELSE 'linkedin_user' END AS source_provider,
+            source_url AS posting_url,substr(description,1,900) AS description
+            FROM user_submitted_jobs WHERE dismissed=FALSE ORDER BY saved DESC,created_at DESC,id DESC LIMIT 6""")).mappings().all()
+        all_facts = db.execute(text("SELECT fact_key,fact_value,source,verification_status,updated_at FROM candidate_facts WHERE profile_id=1")).mappings().all()
         applications = db.execute(text("""SELECT a.id,j.title,c.name AS company,a.status,a.last_activity_at,
             CASE WHEN a.status IN ('interview','offer','rejected') THEN 'candidate reported and unverified' ELSE 'workspace application record' END AS provenance
             FROM applications a JOIN jobs j ON j.id=a.job_id JOIN companies c ON c.id=j.company_id
@@ -105,7 +111,7 @@ def build_context(question: str | None = None, owner_id: str = "local-developmen
         include_jobs = include_applications = include_tasks = include_employers = include_profile = True
     else:
         broad = bool(terms & {"overview", "summarize", "summary", "prioritize", "prioritise", "progress"}) or "job search" in question.lower()
-        include_profile = bool(terms & {"match", "matching", "fit", "eligibility", "profile", "skill", "skills", "experience", "qualification", "qualifications", "preference", "preferences", "project", "projects", "education", "certification", "employment", "resume", "career"})
+        include_profile = bool(terms & {"match", "matching", "fit", "eligibility", "eligible", "profile", "skill", "skills", "experience", "qualification", "qualifications", "preference", "preferences", "project", "projects", "education", "certification", "employment", "resume", "career", "require", "requires", "requirement", "requirements", "unverified", "verified", "missing", "gap", "gaps"})
         include_jobs = broad or bool(terms & {"job", "jobs", "role", "roles", "opening", "openings", "vacancy", "vacancies", "saved"}) or include_profile
         include_applications = broad or bool(terms & {"application", "applications", "applied", "status", "statuses", "interview", "offer", "rejection", "pipeline"})
         include_tasks = broad or bool(terms & {"task", "tasks", "todo", "pending", "followup", "followups", "step", "steps"})
@@ -129,7 +135,25 @@ def build_context(question: str | None = None, owner_id: str = "local-developmen
         selected["provenance"] = "candidate's current career preferences; not resume facts"
         context["career_preferences"] = selected
     if include_jobs:
-        context["open_job_records"] = [dict(row) for row in jobs]
+        parsed_facts = fact_map(all_facts)
+        combined_jobs = [dict(row) for row in manual_jobs] + [dict(row) for row in jobs]
+        job_records = []
+        for row in combined_jobs:
+            ev = evaluate_job(row, parsed_facts, career_preferences)
+            record = {k: v for k, v in row.items() if k != "description"}
+            if row.get("description"):
+                record["description_excerpt"] = row["description"]
+            record["eligibility"] = {
+                "status": ev["eligibility"],
+                "reasons": ev["reasons"],
+                "required_skills": ev["required_skills"],
+                "preferred_skills": ev["preferred_skills"],
+                "matched_required_skills": ev["matched_required_skills"],
+                "matched_preferred_skills": ev["matched_preferred_skills"],
+                "missing_requirements": ev["missing_requirements"],
+            }
+            job_records.append(record)
+        context["open_job_records"] = job_records
     if include_applications:
         context["application_records"] = [dict(row) for row in applications]
         context["application_workflows"] = [{**dict(row), "missing_fields": _json_value(row["missing_fields"])} for row in workflows]
@@ -140,7 +164,8 @@ def build_context(question: str | None = None, owner_id: str = "local-developmen
         context["employer_source_coverage"] = [dict(row) for row in employers]
     encoded = json.dumps(context, ensure_ascii=False, default=str)
     if len(encoded) > MAX_CONTEXT_CHARS:
-        # Description text is absent from the context. Trim only lower-priority rows.
+        for row in context.get("open_job_records", []):
+            row.pop("description_excerpt", None)
         for key in ("open_job_records", "employer_source_coverage", "application_records", "application_workflows", "pending_tasks", "pending_workflow_tasks", "candidate_reported_facts"):
             while context.get(key) and len(json.dumps(context, ensure_ascii=False, default=str)) > MAX_CONTEXT_CHARS:
                 context[key].pop()

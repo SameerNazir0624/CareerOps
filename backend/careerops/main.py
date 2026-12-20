@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
+
+import httpx
 
 from .env import load_root_env
 
@@ -25,8 +29,11 @@ from .auth import check_login_limit, issue_session, production_mode, require_acc
 from .assistant import MAX_HISTORY_MESSAGES, build_context
 from .db import database_url, engine_for, migrate, session
 from .eligibility import evaluate_job, fact_map, required_years
+from .scam_risk import PERSONAL_EMAIL_PATTERN, assess_scam_risk
+from .application_materials import build_application_materials
+from .referral_drafts import build_referral_draft
 from .integrations.ats import configured_boards
-from .integrations.discovery import refresh_configured_boards, register_boards, register_employers, seed_development_fixtures
+from .integrations.discovery import refresh_configured_boards, refresh_summary, register_boards, register_employers, seed_development_fixtures
 from .knowledge_base import max_pdf_bytes
 from .knowledge_routes import router as knowledge_router
 from .openrouter import MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS, MAX_REQUESTS_PER_DAY, MAX_TOKENS_PER_DAY, MODEL, ProviderError, interpret_job, send_free_chat
@@ -131,6 +138,49 @@ class LinkedInJobInput(BaseModel):
     description: str = Field(min_length=20, max_length=40000)
 
 
+OFFICIAL_EMPLOYER_HOSTS = {
+    "Infosys": {"career.infosys.com"},
+    "JPMorgan Chase": {"jpmc.fa.oraclecloud.com"},
+    "Deloitte": {"apply.deloitte.com"},
+    "Cognizant": {"careers.cognizant.com"},
+    "Capgemini": {"capgemini.com", "www.capgemini.com"},
+}
+
+
+def _validate_official_employer_url(company: str | None, value: str) -> str:
+    parsed = urlsplit(value.strip())
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme != "https" or parsed.username or parsed.password or host not in OFFICIAL_EMPLOYER_HOSTS.get(company or "", set()):
+        raise ValueError("Use the matching employer's official HTTPS career URL")
+    return urlunsplit(("https", host, parsed.path or "/", parsed.query, ""))
+
+
+class ManualEmployerUrlPreviewInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    company: Literal["Infosys", "JPMorgan Chase", "Deloitte", "Cognizant", "Capgemini"]
+    url: str = Field(min_length=12, max_length=1500)
+
+    @field_validator("url")
+    @classmethod
+    def require_official_source(cls, value: str, info) -> str:
+        return _validate_official_employer_url(info.data.get("company"), value)
+
+
+class ManualEmployerJobInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    company: Literal["Infosys", "JPMorgan Chase", "Deloitte", "Cognizant", "Capgemini"]
+    url: str = Field(min_length=12, max_length=1500)
+    application_url: str | None = Field(default=None, max_length=1500)
+    title: str = Field(min_length=1, max_length=500)
+    location: str = Field(default="Location not provided", max_length=300)
+    description: str = Field(min_length=20, max_length=40000)
+
+    @field_validator("url")
+    @classmethod
+    def require_official_source(cls, value: str, info) -> str:
+        return _validate_official_employer_url(info.data.get("company"), value)
+
+
 class WorkflowCreateInput(BaseModel):
     job_id: int | None = Field(default=None, ge=1)
     linkedin_job_id: int | None = Field(default=None, ge=1)
@@ -146,6 +196,44 @@ class WorkflowCreateInput(BaseModel):
 class WorkflowNotesInput(BaseModel):
     notes: str = Field(default="", max_length=4000)
     follow_up_at: str | None = Field(default=None, max_length=40)
+
+
+class ApplicationMaterialsInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    questions: list[str] = Field(default_factory=list, max_length=10)
+
+    @field_validator("questions")
+    @classmethod
+    def clean_questions(cls, values: list[str]) -> list[str]:
+        cleaned = [value.strip()[:1000] for value in values if isinstance(value, str) and value.strip()]
+        if any(len(value) < 5 for value in cleaned):
+            raise ValueError("Application questions must contain at least five characters")
+        return cleaned
+
+
+class ReferralDraftInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=2, max_length=200)
+    role: str = Field(min_length=2, max_length=200)
+    team: str = Field(default="", max_length=200)
+    location: str = Field(default="", max_length=160)
+    source_url: str = Field(min_length=12, max_length=1500)
+    source_evidence: str = Field(min_length=20, max_length=1200)
+    confidence: float = Field(ge=0, le=1)
+
+    @field_validator("name", "role", "team", "location", "source_evidence")
+    @classmethod
+    def trim_referral_text(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("source_url")
+    @classmethod
+    def require_public_https_source(cls, value: str) -> str:
+        parsed = urlsplit(value)
+        host = (parsed.hostname or "").casefold()
+        if parsed.scheme != "https" or not host or host == "linkedin.com" or host.endswith(".linkedin.com"):
+            raise ValueError("Referral evidence must be an HTTPS public source outside LinkedIn")
+        return value
 
 
 class WorkflowStatusInput(BaseModel):
@@ -410,14 +498,13 @@ async def send_ai_message(conversation_id: int, body: AssistantMessageInput, own
             question = body.message
             before_id = None
             message_count = db.execute(text("SELECT COUNT(*) FROM ai_messages WHERE conversation_id=:id"), {"id": conversation_id}).scalar_one()
-            db.execute(text("INSERT INTO ai_messages(conversation_id,role,content,created_at) VALUES(:id,'user',:content,:now)"), {"id": conversation_id, "content": question, "now": now})
+            before_id = db.execute(text("INSERT INTO ai_messages(conversation_id,role,content,created_at) VALUES(:id,'user',:content,:now) RETURNING id"), {"id": conversation_id, "content": question, "now": now}).scalar_one()
             title = question[:77].rstrip() + ("..." if len(question) > 80 else "") if message_count == 0 else conversation["title"]
             db.execute(text("UPDATE ai_conversations SET title=:title,updated_at=:now WHERE id=:id AND owner_id=:owner"), {"title": title, "now": now, "id": conversation_id, "owner": owner_id})
         history_sql = "SELECT role,content,id FROM ai_messages WHERE conversation_id=:id"
         history_params = {"id": conversation_id, "limit": MAX_HISTORY_MESSAGES}
-        if before_id is not None:
-            history_sql += " AND id<:before_id"
-            history_params["before_id"] = before_id
+        history_sql += " AND id<:before_id"
+        history_params["before_id"] = before_id
         history_sql += " ORDER BY id DESC LIMIT :limit"
         history = db.execute(text(f"SELECT role,content FROM ({history_sql}) recent ORDER BY id"), history_params).mappings().all()
 
@@ -461,7 +548,10 @@ async def send_ai_message(conversation_id: int, body: AssistantMessageInput, own
             reason = "request failed"
         raise HTTPException(503, f"OpenRouter {reason}. CareerOps data remains available.") from None
     try:
-        payload = json.loads(result["content"])
+        raw_content = result["content"].strip()
+        if raw_content.startswith("```"):
+            raw_content = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content, flags=re.I | re.S).strip()
+        payload = json.loads(raw_content)
         answer = payload.get("answer") if isinstance(payload, dict) else None
         if not isinstance(answer, str) or not answer.strip():
             raise ValueError("missing answer")
@@ -494,7 +584,7 @@ async def refresh() -> dict:
         raise HTTPException(429, "Discovery was refreshed recently. Try again in 30 seconds.")
     last_refresh_at = now
     results = await refresh_configured_boards()
-    return {"items": results, "count": len(results), "finished_at": utc_now()}
+    return {**refresh_summary(results), "items": results, "count": len(results), "finished_at": utc_now()}
 
 
 @private.get("/jobs")
@@ -521,8 +611,9 @@ def jobs(q: str = Query(default="", max_length=200), company: str = Query(defaul
         if terms:
             filters.append("(" + " OR ".join(f"LOWER({field}) LIKE :{key}_{index}" for index in range(len(terms))) + ")")
             params.update({f"{key}_{index}": f"%{term.casefold()}%" for index, term in enumerate(terms)})
-    if source.strip() and source != "linkedin_user":
-        if source in {"greenhouse", "ashby", "lever", "fixture"}:
+    user_sources = {"linkedin_user", "manual_official_url"}
+    if source.strip() and source not in user_sources:
+        if source in {"greenhouse", "ashby", "lever", "remotive", "arbeitnow", "fixture"}:
             filters.append("j.source_provider=:source")
             params["source"] = source
         else:
@@ -532,10 +623,14 @@ def jobs(q: str = Query(default="", max_length=200), company: str = Query(defaul
         filters.append(f"(LOWER(j.description) LIKE :skill_{index} OR LOWER(j.title) LIKE :skill_{index})")
         params[f"skill_{index}"] = f"%{term.casefold()}%"
     with session() as db:
-        data = [] if source == "linkedin_user" else _all_jobs(db, filters, params, 200)
-        if not source or source == "linkedin_user":
+        data = [] if source in user_sources else _all_jobs(db, filters, params, 200)
+        if not source or source in user_sources:
             user_filters = ["dismissed=FALSE"]
+            if source in user_sources:
+                user_filters.append("source_kind=:submitted_source")
             user_params: dict = {}
+            if source in user_sources:
+                user_params["submitted_source"] = "manual_official_url" if source == "manual_official_url" else "linkedin_user_provided"
             if status == "saved": user_filters.append("saved=TRUE")
             for key, value, columns in (("q", q, ("title", "company", "description")), ("company", company, ("company",)), ("location", location, ("location",)), ("title", title, ("title",))):
                 if value.strip():
@@ -552,11 +647,11 @@ def jobs(q: str = Query(default="", max_length=200), company: str = Query(defaul
                     user_params.update({f"{key}_{index}": f"%{term.casefold()}%" for index, term in enumerate(terms)})
             if employment_type.strip():
                 user_filters.append("1=0")
-            user_rows = db.execute(text(f"SELECT id,title,company,location,description,source_url,application_url,created_at,saved,dismissed FROM user_submitted_jobs WHERE {' AND '.join(user_filters)} ORDER BY created_at DESC LIMIT 200"), user_params).mappings().all()
-            data.extend({"id": -row["id"], "external_id": f"linkedin:{row['id']}", "title": row["title"], "company": row["company"],
+            user_rows = db.execute(text(f"SELECT id,title,company,location,description,source_url,application_url,created_at,saved,dismissed,source_kind FROM user_submitted_jobs WHERE {' AND '.join(user_filters)} ORDER BY created_at DESC LIMIT 200"), user_params).mappings().all()
+            data.extend({"id": -row["id"], "external_id": f"{row['source_kind']}:{row['id']}", "title": row["title"], "company": row["company"],
                 "location": row["location"], "department": "", "employment_type": "Unknown", "experience": "Unknown", "description": row["description"],
                 "description_html": "", "posting_url": row["source_url"], "application_url": row["application_url"], "posted_at": row["created_at"], "source_kind": "user_provided",
-                "source_provider": "linkedin_user", "source_board_id": "", "source_url": row["source_url"], "fetched_at": row["created_at"],
+                "source_provider": "manual_official_url" if row["source_kind"] == "manual_official_url" else "linkedin_user", "source_board_id": "", "source_url": row["source_url"], "fetched_at": row["created_at"],
                 "status": "open", "saved": row["saved"], "dismissed": row["dismissed"], "company_id": None} for row in user_rows)
         facts = fact_map(_candidate_facts(db, owner_id))
         preferences = _career_preferences(db, owner_id)
@@ -575,13 +670,20 @@ def jobs(q: str = Query(default="", max_length=200), company: str = Query(defaul
         data = [job for job in data if (publication_date(job) is not None and publication_date(job) >= published_since)]
     if required_years_max is not None:
         data = [job for job in data if required_years(job) is None or required_years(job) <= required_years_max]
+    email_counts: dict[str, int] = {}
+    for job in data:
+        for em in set(m.casefold() for m in PERSONAL_EMAIL_PATTERN.findall(str(job.get("description") or ""))):
+            email_counts[em] = email_counts.get(em, 0) + 1
     for job in data:
         job["eligibility"] = evaluate_job(job, facts, preferences)
+        emails = set(m.casefold() for m in PERSONAL_EMAIL_PATTERN.findall(str(job.get("description") or "")))
+        dup_contact = any(email_counts.get(em, 0) > 1 for em in emails)
+        job["scam_risk"] = assess_scam_risk(job, duplicate_suspicious_contact=dup_contact)
         job.pop("fixture_score", None)
     data.sort(key=lambda job: job.get("posted_at") or "", reverse=True)
     data = data[:limit]
     kinds = {job["source_kind"] for job in data}
-    label = "User-provided LinkedIn and employer data" if "user_provided" in kinds else "Live and development fixture records" if "fixture" in kinds else "Live employer records"
+    label = "User-provided and manually transcribed employer records" if "user_provided" in kinds else "Live and development fixture records" if "fixture" in kinds else "Live employer records"
     return {"items": data, "count": len(data), "limit": limit, "profile_configured": any(fact["verification_status"] == "verified" and fact["value"] not in (None, "", [], {}) for fact in facts.values()),
             "data_label": label}
 
@@ -629,6 +731,104 @@ def add_linkedin_job(body: LinkedInJobInput) -> dict:
     return {**dict(row), "source_kind": "user_provided", "source_provider": "linkedin_user", "fetched_at": row["created_at"]}
 
 
+def _strip_html(raw: str) -> str:
+    cleaned = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw, flags=re.I | re.S)
+    cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+    return re.sub(r"\s+", " ", html.unescape(cleaned)).strip()
+
+
+def _extract_official_vacancy_preview(html_text: str, url: str) -> dict:
+    title = ""
+    location = ""
+    description = ""
+    external_id = ""
+    for block in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', html_text, flags=re.I | re.S):
+        try:
+            data = json.loads(html.unescape(block.strip()))
+        except (ValueError, TypeError):
+            continue
+        items = data if isinstance(data, list) else data.get("@graph", [data]) if isinstance(data, dict) else []
+        for item in items:
+            if isinstance(item, dict) and str(item.get("@type") or "").casefold() == "jobposting":
+                title = str(item.get("title") or "").strip()[:500]
+                description = _strip_html(str(item.get("description") or ""))[:40000]
+                ident = item.get("identifier")
+                if isinstance(ident, dict):
+                    external_id = str(ident.get("value") or "").strip()[:120]
+                elif ident:
+                    external_id = str(ident).strip()[:120]
+                loc = item.get("jobLocation")
+                loc_obj = loc[0] if isinstance(loc, list) and loc else loc
+                if isinstance(loc_obj, dict):
+                    addr = loc_obj.get("address")
+                    if isinstance(addr, dict):
+                        parts = [str(addr.get(k) or "").strip() for k in ("addressLocality", "addressRegion", "addressCountry")]
+                        location = ", ".join(p for p in parts if p)[:300]
+                break
+        if title or description:
+            break
+    if not title:
+        m = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html_text, flags=re.I) or re.search(r"<title[^>]*>(.*?)</title>", html_text, flags=re.I | re.S)
+        if m:
+            title = _strip_html(m.group(1))[:500]
+    if not description:
+        m = re.search(r'<meta[^>]+name=["\']description["\'][^>]+content=["\']([^"\']+)["\']', html_text, flags=re.I)
+        if m:
+            description = _strip_html(m.group(1))[:40000]
+    if not external_id:
+        m = re.search(r"/jobs/([A-Za-z0-9_-]{4,60})(?:/|$)", urlsplit(url).path)
+        if m:
+            external_id = m.group(1)
+    missing = [name for name, val in (("title", title), ("location", location), ("description", description), ("job_id", external_id)) if not val]
+    parsed = bool(title and len(description) >= 20)
+    return {"parsed": parsed, "title": title, "location": location, "description": description, "external_id": external_id, "missing_fields": missing}
+
+
+@private.post("/manual/employer-jobs/fetch")
+async def fetch_manual_employer_job(body: ManualEmployerUrlPreviewInput) -> dict:
+    """Attempt bounded public retrieval of an official target vacancy URL; never bypass blocks."""
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0), follow_redirects=False, trust_env=False, headers={"User-Agent": "CareerOps/0.1 (+official vacancy preview)", "Accept": "text/html,application/xhtml+xml"}) as client:
+            response = await client.get(body.url)
+    except httpx.HTTPError as exc:
+        return {"parsed": False, "url": body.url, "company": body.company, "http_status": None,
+                "reason": f"Public retrieval failed ({type(exc).__name__}); transcribe the vacancy details manually.",
+                "missing_fields": ["title", "location", "description", "job_id"]}
+    if response.status_code != 200:
+        return {"parsed": False, "url": body.url, "company": body.company, "http_status": response.status_code,
+                "reason": f"Official page returned HTTP {response.status_code} (not directly readable here); transcribe the vacancy details manually.",
+                "missing_fields": ["title", "location", "description", "job_id"]}
+    text_body = response.text[:300_000]
+    lowered = text_body.casefold()
+    if any(marker in lowered for marker in ("captcha", "verify you are human", "cloudflare", "access denied")):
+        return {"parsed": False, "url": body.url, "company": body.company, "http_status": 200,
+                "reason": "Official page returned an anti-bot or access-control challenge; CareerOps will not bypass it. Transcribe details manually.",
+                "missing_fields": ["title", "location", "description", "job_id"]}
+    extracted = _extract_official_vacancy_preview(text_body, body.url)
+    reason = None if extracted["parsed"] else "Official page did not expose a readable job title and description in static HTML (likely client-rendered); transcribe details manually."
+    return {**extracted, "url": body.url, "company": body.company, "http_status": 200, "reason": reason}
+
+
+@private.post("/manual/employer-jobs")
+def add_manual_employer_job(body: ManualEmployerJobInput) -> dict:
+    """Store candidate-transcribed details from a target employer's official vacancy page; never fetch the page."""
+    application_url = body.application_url.strip() if body.application_url else None
+    if application_url:
+        parts = urlsplit(application_url)
+        if parts.scheme != "https" or not parts.hostname or parts.username or parts.password:
+            raise HTTPException(422, "Employer application URL must be an HTTPS public link.")
+        application_url = urlunsplit(("https", parts.netloc, parts.path or "/", parts.query, ""))
+    now = utc_now()
+    with session() as db:
+        row = db.execute(text("""INSERT INTO user_submitted_jobs(source_url,application_url,title,company,location,description,created_at,source_kind)
+          VALUES(:url,:application_url,:title,:company,:location,:description,:now,'manual_official_url')
+          ON CONFLICT(source_url) DO UPDATE SET application_url=coalesce(excluded.application_url,user_submitted_jobs.application_url),title=excluded.title,company=excluded.company,location=excluded.location,description=excluded.description,source_kind='manual_official_url'
+          RETURNING id,title,company,location,source_url,application_url,created_at"""), {
+            "url": body.url, "title": body.title.strip(), "company": body.company,
+            "application_url": application_url, "location": body.location.strip(), "description": body.description.strip(), "now": now}).mappings().one()
+    return {**dict(row), "source_kind": "user_provided", "source_provider": "manual_official_url", "retrieval_mode": "candidate_transcribed_no_fetch", "fetched_at": row["created_at"]}
+
+
 @private.get("/candidate/profile")
 def get_profile() -> dict:
     with session() as db:
@@ -662,18 +862,19 @@ def _verified_claims(facts: dict[str, dict]) -> dict[str, dict]:
 
 def _workflow_job(db, job_id: int | None, user_job_id: int | None) -> tuple[dict, str]:
     if job_id is not None:
-        row = db.execute(text("""SELECT j.id,j.external_id,j.title,j.location,j.employment_type,j.description,j.posting_url,j.posted_at,j.source_kind,
+        row = db.execute(text("""SELECT j.id,j.external_id,j.title,j.location,j.employment_type,j.description,j.posting_url,j.posted_at,j.fetched_at,j.source_kind,
           j.source_provider,j.status,c.name AS company FROM jobs j JOIN companies c ON c.id=j.company_id WHERE j.id=:id"""), {"id": job_id}).mappings().first()
         if not row:
             raise HTTPException(404, "Job not found")
         if row["source_kind"] != "live":
-            raise HTTPException(409, "Application drafts require a live employer vacancy or a user-provided LinkedIn job.")
+            raise HTTPException(409, "Application drafts require a live employer vacancy or a manually provided vacancy.")
         return dict(row), f"job:{job_id}"
-    row = db.execute(text("SELECT id,title,company,location,description,source_url,application_url,created_at FROM user_submitted_jobs WHERE id=:id"), {"id": user_job_id}).mappings().first()
+    row = db.execute(text("SELECT id,title,company,location,description,source_url,application_url,created_at,source_kind FROM user_submitted_jobs WHERE id=:id"), {"id": user_job_id}).mappings().first()
     if not row:
-        raise HTTPException(404, "User-provided LinkedIn job not found")
-    job = {**dict(row), "source_kind": "user_provided", "source_provider": "linkedin_user", "posting_url": row["source_url"], "posted_at": row["created_at"]}
-    return job, f"linkedin:{user_job_id}"
+        raise HTTPException(404, "User-provided vacancy not found")
+    provider = "manual_official_url" if row["source_kind"] == "manual_official_url" else "linkedin_user"
+    job = {**dict(row), "source_kind": "user_provided", "source_provider": provider, "posting_url": row["source_url"], "posted_at": row["created_at"]}
+    return job, f"manual:{user_job_id}" if provider == "manual_official_url" else f"linkedin:{user_job_id}"
 
 
 def _make_draft(job: dict, facts: dict[str, dict], preferences: dict | None = None) -> tuple[str, dict, list[str], list[str]]:
@@ -776,6 +977,60 @@ def resume_application_workflow(workflow_id: int, owner_id: str = Depends(requir
                 "id": workflow_id, "status": status, "detail": f"Draft resumed after profile review; status moved from {old_status} to {status}.", "now": now})
         row = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
     return {"workflow": _workflow_dict(row), "eligibility_reasons": reasons}
+
+
+@private.post("/application-workflows/{workflow_id}/materials")
+def prepare_application_materials(workflow_id: int, body: ApplicationMaterialsInput, owner_id: str = Depends(require_access)) -> dict:
+    """Persist a job-specific packet containing only verified candidate facts."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        facts = _candidate_facts(db, owner_id)
+        evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
+        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+            raise HTTPException(409, "Application materials require an eligible or potentially eligible job; review unknown or failed requirements first.")
+        materials = build_application_materials(job, facts, body.questions)
+        draft = json.loads(workflow["draft_data"] or "{}")
+        draft["application_materials"] = materials
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'materials_prepared',:status,:detail,:now,'system','not_applicable')"), {
+            "id": workflow_id, "status": workflow["status"],
+            "detail": f"Evidence-backed resume sections and {len(body.questions)} application answer draft(s) prepared for manual review.", "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "application_materials": materials}
+
+
+@private.post("/application-workflows/{workflow_id}/referral-draft")
+def prepare_referral_draft(workflow_id: int, body: ReferralDraftInput, owner_id: str = Depends(require_access)) -> dict:
+    """Draft a message only from contact details and source evidence supplied for review."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        facts = _candidate_facts(db, owner_id)
+        evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
+        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+            raise HTTPException(409, "Referral drafts require an eligible or potentially eligible job.")
+        try:
+            referral = build_referral_draft(job, facts, body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+        draft = json.loads(workflow["draft_data"] or "{}")
+        draft["referral_draft"] = referral
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,evidence_url,occurred_at,reported_by,verification_status) VALUES(:id,'referral_draft_prepared',:status,:detail,:source,:now,'system','candidate_supplied_unverified')"), {
+            "id": workflow_id, "status": workflow["status"],
+            "detail": "Referral message draft prepared from candidate-supplied public-source evidence. Contact employment and identity were not independently verified.",
+            "source": body.source_url, "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "referral_draft": referral}
 
 
 @private.patch("/application-workflows/{workflow_id}")

@@ -39,6 +39,10 @@ class Board:
         if self.provider == "lever":
             host = "api.eu.lever.co" if self.region == "eu" else "api.lever.co"
             return f"https://{host}/v0/postings/{self.board_id}?mode=json&limit=100"
+        if self.provider == "remotive":
+            return f"https://remotive.com/api/remote-jobs?category={self.board_id}&limit=50"
+        if self.provider == "arbeitnow":
+            return "https://www.arbeitnow.com/api/job-board-api"
         raise ValueError(f"Unsupported ATS provider: {self.provider}")
 
 
@@ -87,7 +91,7 @@ def configured_boards() -> list[Board]:
     boards = []
     for item in payload["boards"]:
         provider = item["provider"]
-        if provider not in {"greenhouse", "ashby", "lever"}:
+        if provider not in {"greenhouse", "ashby", "lever", "remotive", "arbeitnow"}:
             continue
         boards.append(Board(**{**item, "region": item.get("region", "global")}))
     return boards
@@ -164,14 +168,18 @@ async def _lever_jobs(client: httpx.AsyncClient, board: Board) -> tuple[list[dic
 
 async def fetch_board(board: Board, client: httpx.AsyncClient | None = None) -> tuple[list[JobRecord], int, int, list[int]]:
     owned = client is None
-    session = client or httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, headers={"Accept": "application/json", "User-Agent": "CareerOps/0.1 (+public job discovery)"})
+    # Public ATS endpoints are directly reachable from the local runtime.
+    # Inherited HTTP(S)_PROXY values can point at an unavailable proxy
+    # and make every request fail before DNS/TLS. Keep TLS verification enabled
+    # while making these public source requests directly.
+    session = client or httpx.AsyncClient(timeout=TIMEOUT, follow_redirects=False, trust_env=False, headers={"Accept": "application/json", "User-Agent": "CareerOps/0.1 (+public job discovery)"})
     try:
         if board.provider == "lever":
             raw_jobs, retries, status_codes = await _lever_jobs(session, board)
         else:
             payload, retries, status_code = await _request_json(session, board.request_url)
             status_codes = [status_code]
-            raw_jobs = payload.get("jobs") if board.provider == "ashby" and isinstance(payload, dict) else payload.get("jobs") if isinstance(payload, dict) else None
+            raw_jobs = payload.get("data") if board.provider == "arbeitnow" and isinstance(payload, dict) else payload.get("jobs") if isinstance(payload, dict) else None
             if not isinstance(raw_jobs, list):
                 raise SourceError(f"{board.provider} response did not contain a jobs list", retries)
         records, duplicates = normalize_jobs(board, raw_jobs)
@@ -207,6 +215,29 @@ def normalize_jobs(board: Board, raw_jobs: list[dict]) -> tuple[list[JobRecord],
             posting_url = _url(item.get("applyUrl") or item.get("jobUrl"), board.careers_url)
             employment_type = _string(item.get("employmentType"), "Unknown")
             posted_at = _string(item.get("publishedAt"))
+        elif board.provider == "remotive":
+            external_id = _identifier(item.get("id"))
+            employer_name = _string(item.get("company_name"))
+            category = _string(item.get("category"))
+            department = " · ".join(p for p in (employer_name, category) if p)
+            location = _string(item.get("candidate_required_location"), "Remote")
+            description_html = _string(item.get("description"))
+            description = strip_html(description_html)
+            posting_url = _url(item.get("url"), board.careers_url)
+            employment_type = _string(item.get("job_type"), "Unknown")
+            posted_at = _string(item.get("publication_date"))
+        elif board.provider == "arbeitnow":
+            external_id = _identifier(item.get("slug"))
+            employer_name = _string(item.get("company_name"))
+            tags = ", ".join(str(t) for t in (item.get("tags") or []) if isinstance(t, str))
+            department = " · ".join(p for p in (employer_name, tags) if p)
+            location = _string(item.get("location"), "Remote" if item.get("remote") else "Location not listed")
+            description_html = _string(item.get("description"))
+            description = strip_html(description_html)
+            posting_url = _url(item.get("url"), board.careers_url)
+            employment_type = ", ".join(str(t) for t in (item.get("job_types") or []) if isinstance(t, str)) or "Unknown"
+            created = item.get("created_at")
+            posted_at = str(created) if isinstance(created, (str, int, float)) else ""
         else:
             external_id = _identifier(item.get("id"))
             categories = item.get("categories") if isinstance(item.get("categories"), dict) else {}

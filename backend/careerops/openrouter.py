@@ -17,7 +17,7 @@ MODEL = "openrouter/free"
 MAX_REQUESTS_PER_DAY = 20
 MAX_TOKENS_PER_DAY = 20_000
 MAX_INPUT_CHARS = 10_000
-MAX_OUTPUT_TOKENS = 512
+MAX_OUTPUT_TOKENS = 1024
 _logger = logging.getLogger(__name__)
 
 
@@ -88,11 +88,11 @@ async def send_free_chat(messages: list[dict[str, str]], input_char_count: int, 
     if output_tokens < 1 or output_tokens > MAX_OUTPUT_TOKENS:
         raise ValueError("Output token limit is outside the configured free-route budget.")
     owned = client is None
-    http = client or httpx.AsyncClient(timeout=httpx.Timeout(20, connect=8))
+    http = client or httpx.AsyncClient(timeout=httpx.Timeout(40, connect=10), trust_env=False)
     try:
         response = await http.post("https://openrouter.ai/api/v1/chat/completions", headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json", "HTTP-Referer": "https://careerops.local", "X-Title": "CareerOps"}, json={
             "model": MODEL, "messages": messages, "max_completion_tokens": output_tokens, "temperature": 0.1,
-            "reasoning": {"effort": "low"},
+            "reasoning": {"effort": "minimal"},
             "provider": {"allow_fallbacks": False}, "response_format": {"type": "json_object"},
         })
         payload = response.json()

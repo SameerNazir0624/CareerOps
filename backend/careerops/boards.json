@@ -24,6 +24,54 @@
       "website": "https://whereby.com",
       "careers_url": "https://whereby.com/information/careers/",
       "identifier_source_url": "https://jobs.lever.co/whereby"
+    },
+    {
+      "provider": "greenhouse",
+      "board_id": "databricks",
+      "company": "Databricks",
+      "website": "https://www.databricks.com",
+      "careers_url": "https://www.databricks.com/company/careers/open-positions",
+      "identifier_source_url": "https://boards-api.greenhouse.io/v1/boards/databricks/jobs"
+    },
+    {
+      "provider": "greenhouse",
+      "board_id": "fivetran",
+      "company": "Fivetran",
+      "website": "https://www.fivetran.com",
+      "careers_url": "https://www.fivetran.com/careers",
+      "identifier_source_url": "https://boards-api.greenhouse.io/v1/boards/fivetran/jobs"
+    },
+    {
+      "provider": "ashby",
+      "board_id": "snowflake",
+      "company": "Snowflake",
+      "website": "https://www.snowflake.com",
+      "careers_url": "https://careers.snowflake.com/",
+      "identifier_source_url": "https://api.ashbyhq.com/posting-api/job-board/snowflake"
+    },
+    {
+      "provider": "ashby",
+      "board_id": "atlan",
+      "company": "Atlan",
+      "website": "https://atlan.com",
+      "careers_url": "https://atlan.com/careers/",
+      "identifier_source_url": "https://api.ashbyhq.com/posting-api/job-board/atlan"
+    },
+    {
+      "provider": "remotive",
+      "board_id": "data",
+      "company": "Remotive",
+      "website": "https://remotive.com",
+      "careers_url": "https://remotive.com/remote-jobs/data",
+      "identifier_source_url": "https://remotive.com/api/remote-jobs"
+    },
+    {
+      "provider": "arbeitnow",
+      "board_id": "public",
+      "company": "Arbeitnow",
+      "website": "https://www.arbeitnow.com",
+      "careers_url": "https://www.arbeitnow.com/jobs",
+      "identifier_source_url": "https://www.arbeitnow.com/api/job-board-api"
     }
   ]
 }

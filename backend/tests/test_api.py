@@ -70,6 +70,59 @@ def test_task_resolution_records_review_but_not_fact_verification(client):
     assert "not automatically verified" in detail["events"][0]["detail"]
 
 
+def test_manual_official_target_vacancy_round_trips_into_evidence_backed_materials(client):
+    url = "https://careers.cognizant.com/india-en/jobs/20000399273/technology-operations-engineer/"
+    detail = (
+        "Technology Operations Engineer. Experience: 4 - 7 years. Required Skills: Arista SDWAN and Cisco Firewall. "
+        "Nice to have skills: Medical Devices. Operate enterprise network infrastructures using Arista SDWAN and Cisco Firewall."
+    )
+    body = {"company":"Cognizant", "url":url, "title":"Technology Operations Engineer",
+            "location":"Hyderabad, Telangana, India", "description":detail}
+    imported = client.post("/api/manual/employer-jobs", json=body)
+    assert imported.status_code == 200
+    assert imported.json()["source_provider"] == "manual_official_url"
+    assert imported.json()["retrieval_mode"] == "candidate_transcribed_no_fetch"
+    duplicate = client.post("/api/manual/employer-jobs", json={**body, "title":"Technology Operations Engineer (updated)"})
+    assert duplicate.status_code == 200
+    matches = client.get("/api/jobs?source=manual_official_url&q=Technology%20Operations").json()["items"]
+    assert len(matches) == 1
+    job = matches[0]
+    assert job["posting_url"] == url
+    assert job["source_provider"] == "manual_official_url"
+
+    client.put("/api/candidate/profile", json={
+        "years_experience":7, "skills":["Arista SDWAN", "Cisco Firewall", "Python"],
+        "verified_facts":["years_experience", "skills"],
+    })
+    job = client.get("/api/jobs?source=manual_official_url&q=Technology%20Operations").json()["items"][0]
+    eligibility = job["eligibility"]
+    assert eligibility["matched_required_skills"] == ["Arista SDWAN", "Cisco Firewall"]
+    assert "Medical Devices" in eligibility["preferred_skills"]
+    assert eligibility["eligibility"] in {"eligible", "potentially_eligible"}, eligibility["reasons"]
+
+    created = client.post("/api/application-workflows", json={"linkedin_job_id": imported.json()["id"]})
+    assert created.status_code == 200
+    workflow_id = created.json()["id"]
+    packet = client.post(f"/api/application-workflows/{workflow_id}/materials", json={
+        "questions":["How many years of experience do you have?", "Describe your Medical Devices experience."],
+    })
+    assert packet.status_code == 200
+    materials = packet.json()["application_materials"]
+    assert materials["job"]["official_vacancy_url"] == url
+    assert materials["application_answers"][0]["status"] == "draft_from_verified_facts"
+    assert materials["application_answers"][1]["status"] == "missing_candidate_information"
+    assert materials["application_answers"][1]["answer_draft"] is None
+    persisted = client.get(f"/api/application-workflows/{workflow_id}").json()["workflow"]["draft_data"]["application_materials"]
+    assert persisted["job"]["official_vacancy_url"] == url
+    assert persisted["application_answers"][1]["answer_draft"] is None
+
+
+def test_manual_official_import_rejects_non_target_and_mismatched_urls(client):
+    base = {"company":"Cognizant", "url":"https://example.com/jobs/1", "title":"Engineer", "location":"India", "description":"A sufficiently long public job description."}
+    assert client.post("/api/manual/employer-jobs", json=base).status_code == 422
+    assert client.post("/api/manual/employer-jobs", json={**base, "url":"http://careers.cognizant.com/india-en/jobs/1/"}).status_code == 422
+
+
 def test_manual_status_cannot_claim_submission_or_unverified_outcome(client):
     application_id = client.get("/api/applications").json()["items"][0]["id"]
     assert client.patch(f"/api/applications/{application_id}/status", json={"status": "submitted"}).status_code == 409
@@ -194,7 +247,9 @@ def test_employer_registry_keeps_targets_separate_from_examples(client):
     assert all(not item['enabled'] for item in targets.values())
     assert targets['JPMorganChase']['board_id'] == 'CX_1001'
     assert targets['Infosys']['board_id'] is None
-    assert {item['name'] for item in items if item['registry_group'] == 'integration_example'} == {'Stripe', 'Replit', 'Whereby'}
+    assert {item['name'] for item in items if item['registry_group'] == 'integration_example'} == {
+        'Stripe', 'Replit', 'Whereby', 'Databricks', 'Fivetran', 'Snowflake', 'Atlan', 'Remotive', 'Arbeitnow',
+    }
     for item in targets.values():
         assert client.patch(f"/api/employers/{item['id']}/enabled", json={'enabled':True}).status_code == 409
     example = next(item for item in items if item['name'] == 'Stripe')
@@ -232,6 +287,36 @@ def test_application_workflow_is_resumable_and_manual_handoff_only(client):
     assert detail['events'][0]['event_type'] == 'draft_created'
     assert client.patch(f"/api/application-workflows/{workflow['id']}/status", json={'status':'handed_off'}).status_code == 409
     assert client.patch(f"/api/application-workflows/{workflow['id']}/status", json={'status':'candidate_reported_submitted','evidence_url':'https://example.com/receipt','reference':'R-1'}).status_code == 409
+
+
+def test_application_materials_are_persisted_and_only_use_verified_profile_facts(client):
+    client.put("/api/candidate/profile", json={"years_experience": 2, "skills": ["Python", "AWS"], "verified_facts": ["years_experience", "skills"]})
+    with engine_for().begin() as db:
+        company_id = db.execute(text("INSERT INTO companies(name,website) VALUES('Materials Test Co','https://careers.example') RETURNING id")).scalar_one()
+        job_id = db.execute(text("""INSERT INTO jobs(company_id,external_id,title,location,department,employment_type,experience,description,posting_url,posted_at,source_kind,source_provider,source_board_id,source_url,fetched_at,status)
+          VALUES(:company,'M-1','Data Engineer','Pune','Data','Full time','Unknown','Minimum 1 year experience. Required skills: Python and AWS.','https://careers.example/jobs/M-1','2026-12-20','live','greenhouse','materials-test','https://boards-api.greenhouse.io','2026-12-20','open') RETURNING id"""), {"company": company_id}).scalar_one()
+    workflow = client.post("/api/application-workflows", json={"job_id": job_id}).json()
+    response = client.post(f"/api/application-workflows/{workflow['id']}/materials", json={"questions": ["Which skills do you use?", "What degree do you hold?"]})
+    assert response.status_code == 200
+    materials = response.json()["application_materials"]
+    assert materials["job"]["official_vacancy_url"] == "https://careers.example/jobs/M-1"
+    assert "skills" in materials["verified_claims_used"]
+    assert materials["application_answers"][0]["status"] == "draft_from_verified_facts"
+    assert materials["application_answers"][1]["status"] == "missing_candidate_information"
+    persisted = client.get(f"/api/application-workflows/{workflow['id']}").json()["workflow"]["draft_data"]["application_materials"]
+    assert persisted["job"]["external_id"] == "M-1"
+    assert persisted["submission_automation"] == "disabled"
+    referral = client.post(f"/api/application-workflows/{workflow['id']}/referral-draft", json={
+        "name":"Example Employee", "role":"Data Engineer", "team":"Platform", "location":"Pune",
+        "source_url":"https://careers.example/team", "source_evidence":"Public team biography lists a data engineering role in Pune.", "confidence":0.7,
+    })
+    assert referral.status_code == 200
+    assert "M-1" in referral.json()["referral_draft"]["message_draft"]
+    assert referral.json()["referral_draft"]["contact"]["verification_status"] == "candidate_supplied_not_independently_verified"
+    assert client.post(f"/api/application-workflows/{workflow['id']}/referral-draft", json={
+        "name":"Example Employee", "role":"Data Engineer", "source_url":"https://www.linkedin.com/in/person",
+        "source_evidence":"Candidate supplied public profile details for review.", "confidence":0.7,
+    }).status_code == 422
 
 
 @pytest.mark.parametrize('mode', ['invalid_json', 'rate_limited', 'timeout'])
@@ -284,9 +369,9 @@ def test_openrouter_success_uses_free_router_without_candidate_facts(client, mon
     def handler(request):
         payload = __import__('json').loads(request.content)
         assert payload['model'] == 'openrouter/free'
-        assert payload['max_completion_tokens'] == 512
+        assert payload['max_completion_tokens'] == 1024
         assert 'max_tokens' not in payload
-        assert payload['reasoning'] == {'effort':'low'}
+        assert payload['reasoning'] == {'effort':'minimal'}
         assert payload['provider']['allow_fallbacks'] is False
         assert len(payload['messages']) == 2
         assert 'verified' not in payload['messages'][1]['content'].lower()
@@ -368,8 +453,8 @@ def test_openrouter_reasoning_cannot_consume_the_entire_response_budget(client, 
 
     def handler(request):
         payload = __import__('json').loads(request.content)
-        assert payload['max_completion_tokens'] == MAX_OUTPUT_TOKENS == 512
-        assert payload['reasoning'] == {'effort':'low'}
+        assert payload['max_completion_tokens'] == MAX_OUTPUT_TOKENS == 1024
+        assert payload['reasoning'] == {'effort':'minimal'}
         return httpx.Response(200, json={
             'model':'provider/test-free', 'provider':'test-provider', 'id':'gen-reasoning-only',
             'usage': {'prompt_tokens':12, 'completion_tokens':512, 'total_tokens':524,
@@ -530,10 +615,36 @@ def test_ai_assistant_uses_grounded_context_and_persists_messages(client, monkey
     system = captured['messages'][0]['content']
     assert 'candidate-reported' in system.lower()
     assert 'Northstar' in system
-    assert captured['kwargs']['output_tokens'] <= 512
+    assert captured['kwargs']['output_tokens'] <= 1024
     history = client.get(f"/api/ai/conversations/{conversation['id']}").json()['messages']
     assert [item['role'] for item in history] == ['user', 'assistant']
     assert client.get('/api/ai/conversations').json()['items'][0]['title'] == 'Which roles have the strongest matching skills?'
+
+
+def test_ai_assistant_supplies_prior_messages_once_in_order(client, monkeypatch):
+    requests = []
+
+    async def mock_chat(messages, input_chars, **kwargs):
+        requests.append([item for item in messages if item['role'] != 'system'])
+        return {'content':'{"answer":"Use Python and SQL as examples."}', 'model':'openrouter/free', 'usage':{}, 'budget_reserved_tokens':600, 'status_code':200}
+
+    monkeypatch.setattr('careerops.main.send_free_chat', mock_chat)
+    conversation = client.post('/api/ai/conversations').json()
+    endpoint = f"/api/ai/conversations/{conversation['id']}/messages"
+    prompts = [
+        'My preferred roles are Data Engineer and AWS Data Engineer.',
+        'I have experience with Python, SQL, Snowflake and AWS.',
+        'Which of my skills should I emphasize for this role?',
+    ]
+    for prompt in prompts:
+        assert client.post(endpoint, json={'message':prompt}).status_code == 200
+
+    assert [[item['role'] for item in request] for request in requests] == [
+        ['user'], ['user', 'assistant', 'user'], ['user', 'assistant', 'user', 'assistant', 'user'],
+    ]
+    assert [[item['content'] for item in request if item['role'] == 'user'] for request in requests] == [
+        [prompts[0]], prompts[:2], prompts,
+    ]
 
 
 @pytest.mark.parametrize('failure', ['quota', 'auth', 'timeout'])
@@ -587,3 +698,79 @@ def test_ai_status_reports_availability_without_returning_credentials(client, mo
     assert response.json()['provider'] == 'OpenRouter'
     assert response.json()['model'] == 'openrouter/free'
     assert 'must-not-be-returned-test-value' not in response.text
+
+
+def test_manual_official_url_fetch_extracts_json_ld_and_reports_blocks(client, monkeypatch):
+    import httpx
+    from careerops.main import _extract_official_vacancy_preview
+
+    sample_html = '''<html><head><title>Data Engineer | Cognizant</title>
+    <script type="application/ld+json">
+    {"@type":"JobPosting","title":"AWS Data Engineer","identifier":{"value":"COG-12345"},
+     "description":"<p>Required skills: Python, SQL, AWS. Experience: 1 - 3 years.</p>",
+     "jobLocation":{"address":{"addressLocality":"Bengaluru","addressRegion":"KA","addressCountry":"IN"}}}
+    </script></head><body></body></html>'''
+    extracted = _extract_official_vacancy_preview(sample_html, "https://careers.cognizant.com/india-en/jobs/COG-12345/aws-data-engineer/")
+    assert extracted["parsed"] is True
+    assert extracted["title"] == "AWS Data Engineer"
+    assert extracted["location"] == "Bengaluru, KA, IN"
+    assert extracted["external_id"] == "COG-12345"
+    assert extracted["missing_fields"] == []
+
+    class BlockedClient:
+        def __init__(self, *args, **kwargs): pass
+        async def __aenter__(self): return self
+        async def __aexit__(self, *args): return False
+        async def get(self, url):
+            return httpx.Response(403, request=httpx.Request("GET", url), text="Access denied")
+
+    monkeypatch.setattr("careerops.main.httpx.AsyncClient", BlockedClient)
+    resp = client.post("/api/manual/employer-jobs/fetch", json={
+        "company": "Cognizant",
+        "url": "https://careers.cognizant.com/india-en/jobs/20000399273/technology-operations-engineer/"
+    })
+    assert resp.status_code == 200
+    assert resp.json()["parsed"] is False
+    assert resp.json()["http_status"] == 403
+    assert "transcribe" in resp.json()["reason"].lower()
+
+
+def test_ai_context_includes_manual_official_vacancy_and_fenced_json_answer(client, monkeypatch):
+    from careerops.assistant import build_context
+
+    url = "https://careers.cognizant.com/india-en/jobs/20000399273/data-engineer/"
+    client.post("/api/manual/employer-jobs", json={
+        "company": "Cognizant",
+        "url": url,
+        "title": "Data Engineer",
+        "location": "Bengaluru, India",
+        "description": "Experience: 1 - 3 years. Required skills: Python, SQL, Snowflake, AWS. Preferred skills: Kafka."
+    })
+    client.put("/api/candidate/profile", json={
+        "years_experience": 1.5,
+        "skills": ["Python", "SQL", "Snowflake", "AWS"],
+        "verified_facts": ["years_experience", "skills"]
+    })
+    for question in (
+        "What does the Data Engineer role require?",
+        "Which skills from this candidate profile match the vacancy?",
+        "What requirements remain unverified?",
+    ):
+        ctx = build_context(question)["encoded"]
+        assert "manual_official_url" in ctx
+        assert "Snowflake" in ctx
+        assert "Kafka" in ctx
+
+    async def fenced_chat(messages, input_chars, **kwargs):
+        return {"content": '```json\n{"answer":"Matched required skills: Python, SQL, Snowflake, AWS."}\n```',
+                "model": "openrouter/free", "usage": {}, "budget_reserved_tokens": 500, "status_code": 200}
+
+    monkeypatch.setattr("careerops.main.send_free_chat", fenced_chat)
+    conv = client.post("/api/ai/conversations").json()
+    reply = client.post(f"/api/ai/conversations/{conv['id']}/messages", json={"message": "Which skills from this candidate profile match the vacancy?"})
+    assert reply.status_code == 200
+    assert "Snowflake" in reply.json()["content"]
+
+    dispose_engines()
+    reloaded = client.get(f"/api/ai/conversations/{conv['id']}").json()
+    assert [m["role"] for m in reloaded["messages"]] == ["user", "assistant"]

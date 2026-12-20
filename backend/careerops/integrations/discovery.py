@@ -133,6 +133,19 @@ async def refresh_configured_boards() -> list[dict]:
     return results
 
 
+def refresh_summary(results: list[dict]) -> dict:
+    """Report whole-run state without treating a valid empty source as failure."""
+    counts = {status: sum(1 for item in results if item.get("status") == status)
+              for status in ("success", "empty", "failed")}
+    if not results or counts["failed"] == len(results):
+        state = "failed"
+    elif counts["failed"]:
+        state = "partially_completed"
+    else:
+        state = "completed"
+    return {"status": state, "source_counts": counts, "enabled_sources": len(results)}
+
+
 def seed_development_fixtures() -> None:
     """Create clearly labeled development-only fixtures without replacing live jobs."""
     fixtures = [
