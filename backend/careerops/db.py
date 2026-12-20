@@ -68,6 +68,48 @@ def migrate() -> None:
     config = Config(str(ROOT / "alembic.ini"))
     config.set_main_option("sqlalchemy.url", database_url().replace("%", "%%"))
     command.upgrade(config, "head")
+    pk = "SERIAL PRIMARY KEY" if database_url().startswith("postgresql") else "INTEGER PRIMARY KEY"
+    with engine_for().begin() as conn:
+        for ddl in (
+            "CREATE INDEX IF NOT EXISTS idx_jobs_open_dismissed ON jobs(status, dismissed, posted_at)",
+            "CREATE INDEX IF NOT EXISTS idx_ckf_owner_status ON candidate_knowledge_facts(owner_id, review_status)",
+            "CREATE INDEX IF NOT EXISTS idx_cdoc_owner_cat ON candidate_documents(owner_id, category, is_current)",
+            f"""CREATE TABLE IF NOT EXISTS local_pairing_codes (
+                id {pk},
+                owner_id VARCHAR(80) NOT NULL,
+                device_name VARCHAR(160) NOT NULL,
+                code_hash VARCHAR(64) NOT NULL UNIQUE,
+                scopes VARCHAR(300) NOT NULL,
+                expires_at VARCHAR(40) NOT NULL,
+                used BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at VARCHAR(40) NOT NULL
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS local_devices (
+                id {pk},
+                owner_id VARCHAR(80) NOT NULL,
+                device_name VARCHAR(160) NOT NULL,
+                token_hash VARCHAR(64) NOT NULL UNIQUE,
+                scopes VARCHAR(300) NOT NULL,
+                revoked BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at VARCHAR(40) NOT NULL,
+                last_seen_at VARCHAR(40)
+            )""",
+            f"""CREATE TABLE IF NOT EXISTS local_browser_tasks (
+                id {pk},
+                owner_id VARCHAR(80) NOT NULL,
+                device_id INTEGER NOT NULL REFERENCES local_devices(id) ON DELETE CASCADE,
+                workflow_id INTEGER NOT NULL REFERENCES application_workflows(id) ON DELETE CASCADE,
+                action VARCHAR(32) NOT NULL,
+                portal_url VARCHAR(1500) NOT NULL,
+                payload_json TEXT NOT NULL,
+                status VARCHAR(64) NOT NULL DEFAULT 'pending',
+                lease_expires_at VARCHAR(40),
+                result_json TEXT,
+                created_at VARCHAR(40) NOT NULL,
+                updated_at VARCHAR(40) NOT NULL
+            )""",
+        ):
+            conn.exec_driver_sql(ddl)
 
 
 def dispose_engines() -> None:

@@ -146,6 +146,18 @@
       "registry_group": "integration_example"
     },
     {
+      "name": "Capco",
+      "career_url": "https://www.capco.com/careers",
+      "provider": "Greenhouse",
+      "board_id": "capco",
+      "source_type": "official_ats_public_api",
+      "source_url": "https://boards-api.greenhouse.io/v1/boards/capco/jobs",
+      "source_provenance": "Public Greenhouse boards API verified live with HTTP 200 (660 jobs) and full job descriptions.",
+      "integration_status": "verified_live_api",
+      "enabled": true,
+      "registry_group": "integration_example"
+    },
+    {
       "name": "Remotive",
       "career_url": "https://remotive.com/remote-jobs/data",
       "provider": "remotive",

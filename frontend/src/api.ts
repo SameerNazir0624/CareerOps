@@ -1,9 +1,34 @@
-import type { Application, ApplicationWorkflow, CandidateProfile, CareerPreferences, Employer, Job, KnowledgeBaseData, SearchPreferences, Summary, Task, Source } from './types';
+import type { Application, ApplicationWorkflow, CandidateProfile, CareerPreferences, Employer, EmployerCredential, ExtractionSummary, Job, KnowledgeBaseData, KnowledgeFact, SearchPreferences, Summary, Task, Source } from './types';
 
 const base = (import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://localhost:8000/api';
 const tokenKey = 'careerops-session';
 
 export class AuthRequiredError extends Error {}
+
+export function formatApiError(detail: unknown, status: number): string {
+  if (typeof detail === 'string' && detail.trim()) return detail;
+  if (Array.isArray(detail)) {
+    const parts = detail.map(item => {
+      if (typeof item === 'string') return item;
+      if (item && typeof item === 'object') {
+        const rec = item as { loc?: unknown[]; msg?: unknown };
+        const loc = Array.isArray(rec.loc)
+          ? rec.loc.filter(p => p !== 'body').map(String).join('.')
+          : '';
+        const msg = typeof rec.msg === 'string' ? rec.msg : 'Invalid value';
+        return loc ? `${loc}: ${msg}` : msg;
+      }
+      return String(item);
+    }).filter(Boolean);
+    if (parts.length) return parts.join('; ');
+  }
+  if (detail && typeof detail === 'object') {
+    const rec = detail as { message?: unknown; detail?: unknown };
+    if (typeof rec.message === 'string' && rec.message.trim()) return rec.message;
+    if (typeof rec.detail === 'string' && rec.detail.trim()) return rec.detail;
+  }
+  return `Request failed (${status})`;
+}
 
 async function request<T>(path: string, options?: RequestInit, unauthenticated = false): Promise<T> {
   const token = sessionStorage.getItem(tokenKey);
@@ -14,7 +39,7 @@ async function request<T>(path: string, options?: RequestInit, unauthenticated =
   if (response.status === 401 && path !== '/auth/login') throw new AuthRequiredError('Sign in to access your private CareerOps workspace.');
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    throw new Error(body.detail ?? `Request failed (${response.status})`);
+    throw new Error(formatApiError(body?.detail, response.status));
   }
   return response.json() as Promise<T>;
 }
@@ -59,18 +84,22 @@ export const api = {
     const token=sessionStorage.getItem(tokenKey);
     const response=await fetch(`${base}/candidate-knowledge/documents?${params}`,{method:'POST',headers:{'Content-Type':'application/pdf',...(token?{Authorization:`Bearer ${token}`}:{})},body:file});
     const result=await response.json().catch(()=>({}));
-    if(!response.ok) throw new Error(result.detail??`Upload failed (${response.status})`);
-    return result as {duplicate:boolean;message?:string;document:KnowledgeBaseData['documents'][number];facts?:KnowledgeBaseData['facts']};
+    if(!response.ok) throw new Error(formatApiError(result?.detail, response.status));
+    return result as {duplicate:boolean;message?:string;document:KnowledgeBaseData['documents'][number];facts?:KnowledgeBaseData['facts'];summary?:ExtractionSummary};
   },
   downloadCareerDocument: async (id:number) => {
     const token=sessionStorage.getItem(tokenKey);
     const response=await fetch(`${base}/candidate-knowledge/documents/${id}/content`,{headers:token?{Authorization:`Bearer ${token}`}:{}});
-    if(!response.ok){const result=await response.json().catch(()=>({}));throw new Error(result.detail??`Download failed (${response.status})`);}
+    if(!response.ok){const result=await response.json().catch(()=>({}));throw new Error(formatApiError(result?.detail, response.status));}
     return response.blob();
   },
+  autofillProfileFromKnowledge: () => request<{updated_fields:string[]}>('/candidate-knowledge/autofill-profile',{method:'POST'}),
   setPrimaryResume: (id:number) => request(`/candidate-knowledge/documents/${id}/primary`,{method:'PATCH'}),
+  verifyCareerDocument: (id:number) => request<{document_id:number;original_filename:string;retrievable:boolean;checksum_match:boolean;stored_checksum:string;computed_checksum:string;file_size:number;verified_at:string}>(`/candidate-knowledge/documents/${id}/verify`,{method:'POST'}),
+  reprocessCareerDocument: (id:number) => request<{document:KnowledgeBaseData['documents'][number];summary:ExtractionSummary}>(`/candidate-knowledge/documents/${id}/reprocess`,{method:'POST'}),
   deleteCareerDocument: (id:number) => request<{deleted:boolean;associated_extracted_facts_deleted:boolean}>(`/candidate-knowledge/documents/${id}`,{method:'DELETE'}),
-  reviewCareerFact: (id:number,status:'verified'|'rejected') => request(`/candidate-knowledge/facts/${id}/review`,{method:'PATCH',body:JSON.stringify({status})}),
+  reviewCareerFact: (id:number,status:'verified'|'rejected',correction?:string) => request(`/candidate-knowledge/facts/${id}/review`,{method:'PATCH',body:JSON.stringify({status,...(correction?{correction}:{})})}),
+  bulkReviewCareerFacts: (payload:{action:'accept_high_confidence'|'verify'|'reject';fact_ids?:number[];edits?:{fact_id:number;correction:string}[]}) => request<{updated_count:number;updated_profile_fields:string[];overview:KnowledgeBaseData['overview'];facts:KnowledgeFact[]}>('/candidate-knowledge/facts/bulk-review',{method:'POST',body:JSON.stringify(payload)}),
   resolveCareerConflict: (id:number,value:{fact_id?:number;correction?:string;resolution_note?:string}) => request(`/candidate-knowledge/conflicts/${id}/resolve`,{method:'POST',body:JSON.stringify(value)}),
   updateCareerPreferences: (preferences:Partial<CareerPreferences>) => request<CareerPreferences>('/candidate-knowledge/preferences',{method:'PUT',body:JSON.stringify(preferences)}),
   applications: (q = '') => request<{ items: Application[]; count: number }>(`/applications?q=${encodeURIComponent(q)}`),
@@ -78,6 +107,12 @@ export const api = {
   createWorkflow: (value:{job_id?:number;linkedin_job_id?:number;notes?:string}) => request<ApplicationWorkflow & {created:boolean}>('/application-workflows',{method:'POST',body:JSON.stringify(value)}),
   resumeWorkflow: (id:number) => request<{workflow:ApplicationWorkflow}>('/application-workflows/'+id+'/resume',{method:'POST'}),
   prepareMaterials: (id:number,questions:string[]) => request<{workflow:ApplicationWorkflow;application_materials:NonNullable<ApplicationWorkflow['draft_data']>['application_materials']}>('/application-workflows/'+id+'/materials',{method:'POST',body:JSON.stringify({questions})}),
+  preparePortalPrefill: (id:number) => request<{workflow:ApplicationWorkflow;portal_prefill:NonNullable<ApplicationWorkflow['draft_data']>['portal_prefill']}>('/application-workflows/'+id+'/portal-prefill',{method:'POST'}),
+  runBrowserApply: (id:number,autoSubmit=false) => request<{workflow:ApplicationWorkflow;browser_execution:NonNullable<ApplicationWorkflow['draft_data']>['browser_execution']}>('/application-workflows/'+id+'/browser-apply',{method:'POST',body:JSON.stringify({auto_submit:autoSubmit})}),
+  startBrowserSession: (id:number) => request<{workflow:ApplicationWorkflow;browser_execution:NonNullable<ApplicationWorkflow['draft_data']>['browser_execution']}>('/application-workflows/'+id+'/browser-start',{method:'POST',body:JSON.stringify({})}),
+  resumeBrowserSession: (id:number) => request<{workflow:ApplicationWorkflow;browser_execution:NonNullable<ApplicationWorkflow['draft_data']>['browser_execution']}>('/application-workflows/'+id+'/browser-resume',{method:'POST',body:JSON.stringify({})}),
+  submitBrowserSession: (id:number) => request<{workflow:ApplicationWorkflow;browser_execution:NonNullable<ApplicationWorkflow['draft_data']>['browser_execution']}>('/application-workflows/'+id+'/browser-submit',{method:'POST',body:JSON.stringify({confirm_submit:true})}),
+  approvePortalPrefill: (id:number) => request<{workflow:ApplicationWorkflow;portal_prefill:NonNullable<ApplicationWorkflow['draft_data']>['portal_prefill']}>('/application-workflows/'+id+'/portal-approve',{method:'POST'}),
   prepareReferralDraft: (id:number,contact:{name:string;role:string;team:string;location:string;source_url:string;source_evidence:string;confidence:number}) => request<{workflow:ApplicationWorkflow;referral_draft:NonNullable<ApplicationWorkflow['draft_data']>['referral_draft']}>('/application-workflows/'+id+'/referral-draft',{method:'POST',body:JSON.stringify(contact)}),
   updateWorkflow: (id:number,value:{notes:string;follow_up_at:string|null}) => request<ApplicationWorkflow>('/application-workflows/'+id,{method:'PATCH',body:JSON.stringify(value)}),
   workflowStatus: (id:number,value:{status:string;evidence_url?:string;reference?:string}) => request('/application-workflows/'+id+'/status',{method:'PATCH',body:JSON.stringify(value)}),
@@ -86,6 +121,10 @@ export const api = {
   tasks: () => request<{ items: Task[]; count: number }>('/tasks'),
   resolveTask: (id: number) => request(`/tasks/${id}/resolve`, { method: 'POST' }),
   status: (id: number, status: string, evidenceUrl?: string) => request(`/applications/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status, evidence_url: evidenceUrl }) }),
+  credentials: () => request<{ items: EmployerCredential[]; count: number }>('/credentials'),
+  saveCredential: (value: { employer: string; domain: string; username: string; password: string; enabled?: boolean }) => request<{ item: EmployerCredential }>('/credentials', { method: 'POST', body: JSON.stringify(value) }),
+  updateCredential: (id: string, value: { enabled?: boolean; username?: string; password?: string }) => request<{ item: EmployerCredential }>(`/credentials/${id}`, { method: 'PATCH', body: JSON.stringify(value) }),
+  deleteCredential: (id: string) => request<{ deleted: boolean }>(`/credentials/${id}`, { method: 'DELETE' }),
 };
 
 export type AIConversation = {id:number;title:string;created_at:string;updated_at:string;last_message?:string|null};

@@ -58,6 +58,14 @@
       "identifier_source_url": "https://api.ashbyhq.com/posting-api/job-board/atlan"
     },
     {
+      "provider": "greenhouse",
+      "board_id": "capco",
+      "company": "Capco",
+      "website": "https://www.capco.com",
+      "careers_url": "https://www.capco.com/careers",
+      "identifier_source_url": "https://boards-api.greenhouse.io/v1/boards/capco/jobs"
+    },
+    {
       "provider": "remotive",
       "board_id": "data",
       "company": "Remotive",

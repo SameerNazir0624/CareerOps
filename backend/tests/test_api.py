@@ -248,7 +248,7 @@ def test_employer_registry_keeps_targets_separate_from_examples(client):
     assert targets['JPMorganChase']['board_id'] == 'CX_1001'
     assert targets['Infosys']['board_id'] is None
     assert {item['name'] for item in items if item['registry_group'] == 'integration_example'} == {
-        'Stripe', 'Replit', 'Whereby', 'Databricks', 'Fivetran', 'Snowflake', 'Atlan', 'Remotive', 'Arbeitnow',
+        'Stripe', 'Replit', 'Whereby', 'Databricks', 'Fivetran', 'Snowflake', 'Atlan', 'Capco', 'Remotive', 'Arbeitnow',
     }
     for item in targets.values():
         assert client.patch(f"/api/employers/{item['id']}/enabled", json={'enabled':True}).status_code == 409

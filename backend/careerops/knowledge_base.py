@@ -13,6 +13,8 @@ from pypdf import PdfReader
 DEFAULT_MAX_PDF_BYTES = 10 * 1024 * 1024
 MAX_PDF_PAGES = 50
 MAX_EXTRACTED_CHARS = 200_000
+DEFAULT_ACCEPTANCE_THRESHOLD = float(os.getenv("CAREEROPS_FACT_ACCEPTANCE_THRESHOLD", "0.70"))
+HIGH_CONFIDENCE_THRESHOLD = 0.90
 DOCUMENT_CATEGORIES = {"resume", "cover_letter", "certification", "academic_record", "project", "portfolio", "assessment", "other"}
 
 
@@ -99,6 +101,16 @@ _EMAIL = re.compile(r"\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b", re.I)
 _PHONE = re.compile(r"(?<!\w)(?:\+?\d[\d ()-]{7,}\d)(?!\w)")
 
 
+def fact_acceptance_tier(confidence: float, review_status: str) -> str:
+    if review_status == "conflicting":
+        return "conflict"
+    if review_status == "rejected":
+        return "rejected"
+    if review_status == "verified":
+        return "auto_accepted"
+    return "pending_review"
+
+
 def _key_part(value: str) -> str:
     clean = re.sub(r"[^a-z0-9]+", "-", value.casefold()).strip("-")
     return clean[:120] or "unspecified"
@@ -159,19 +171,21 @@ def extract_facts(text: str) -> list[dict[str, Any]]:
         if not date_match:
             continue
         prev = lines[index-1] if index > 0 else ""
-        evidence_parts = [prev, line]
+        line_without_date = (line[:date_match.start()] + " " + line[date_match.end():]).strip(" \t|-•()")
+        evidence_parts = [prev if not line_without_date else "", line]
         for following in lines[index+1:index+4]:
             if any(pattern.fullmatch(following.rstrip(":")) for pattern in _HEADINGS.values()):
                 break
             evidence_parts.append(following)
         evidence = " | ".join(part for part in evidence_parts if part)[:1200]
-        heading_match = re.match(r"(?P<role>[^|@]{2,100})\s*(?:\||@|\bat\b)\s*(?P<employer>[^|]{2,120})", prev, re.I)
+        candidate_header = line_without_date if re.search(r"(?:\||@|\bat\b)", line_without_date, re.I) else prev
+        heading_match = re.match(r"(?P<role>[^|@]{2,100})\s*(?:\||@|\bat\b)\s*(?P<employer>[^|]{2,120})", candidate_header, re.I)
         role = heading_match.group("role").strip() if heading_match else None
         employer = heading_match.group("employer").strip() if heading_match else None
-        key = f"employment:{_key_part(employer)}:{_key_part(role)}" if role and employer else f"employment:entry:{_key_part(prev or line)}"
+        key = f"employment:{_key_part(employer)}:{_key_part(role)}" if role and employer else f"employment:entry:{_key_part(candidate_header or line)}"
         value = {"employer": employer, "position": role, "start_date": date_match.group("start"),
                  "end_date": date_match.group("end"), "description": " ".join(evidence_parts[2:])[:800]}
-        facts.append(_fact("employment", key, value, evidence, 0.8 if role and employer else 0.62))
+        facts.append(_fact("employment", key, value, evidence, 0.85 if role and employer else 0.62))
 
     for category in ("education", "certification", "project"):
         for _, line in section_lines[category][:30]:

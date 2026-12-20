@@ -97,3 +97,12 @@ def test_ambiguous_skill_list_and_case_insensitive_matching():
     assert "sql" in [s.casefold() for s in result["required_skills"]]
     assert "snowflake" in [s.casefold() for s in result["required_skills"]]
     assert "dbt" not in [s.casefold() for s in result["required_skills"]]
+
+
+def test_domain_qualified_plus_years_experience_is_parsed():
+    result = evaluate_job(
+        {"title": "Data Engineer I", "description": "Basic qualifications: 1+ years of data engineering experience. Experience with SQL and Python."},
+        {"years_experience": fact(1.5), "skills": fact(["Python", "SQL"])},
+    )
+    assert result["eligibility"] == "eligible"
+    assert result["required_years"] == 1.0

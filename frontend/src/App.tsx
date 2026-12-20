@@ -1,20 +1,21 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Activity, Bookmark, BriefcaseBusiness, Building2, Check, ChevronDown, CircleHelp, Clock3, Command, FileCheck2, LayoutDashboard, ListTodo, MessageCircle, Search, Settings, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
+import { Activity, Bookmark, BriefcaseBusiness, Building2, Check, ChevronDown, CircleHelp, Clock3, Command, FileCheck2, KeyRound, LayoutDashboard, ListTodo, MessageCircle, Search, Settings, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
 import { api, AuthRequiredError } from './api';
 import ApplicationDrawer from './ApplicationDrawer';
 import ApplicationWorkflows from './ApplicationWorkflows';
 import AIAssistant from './AIAssistant';
 import EmployerCoverage from './EmployerCoverage';
+import EmployerCredentials from './EmployerCredentials';
 import JobDiscovery from './JobDiscovery';
 import ProfileSettings from './ProfileSettings';
 import CandidateKnowledge from './CandidateKnowledge';
 import type { Application, Job, Summary, Task } from './types';
 
-type Page = 'Overview' | 'Job discovery' | 'Employer coverage' | 'Applications' | 'Tasks & approvals' | 'AI assistant' | 'My career profile' | 'Settings';
+type Page = 'Overview' | 'Job discovery' | 'Employer coverage' | 'Applications' | 'Tasks & approvals' | 'AI assistant' | 'My career profile' | 'Credentials & sessions' | 'Settings';
 const nav: { label: Page; icon: typeof LayoutDashboard }[] = [
   { label: 'Overview', icon: LayoutDashboard }, { label: 'Job discovery', icon: BriefcaseBusiness },
-  { label: 'Employer coverage', icon: Building2 }, { label: 'Applications', icon: FileCheck2 }, { label: 'Tasks & approvals', icon: ListTodo }, { label: 'AI assistant', icon: MessageCircle }, { label: 'My career profile', icon: UserRound }, { label: 'Settings', icon: Settings },
+  { label: 'Employer coverage', icon: Building2 }, { label: 'Applications', icon: FileCheck2 }, { label: 'Tasks & approvals', icon: ListTodo }, { label: 'AI assistant', icon: MessageCircle }, { label: 'My career profile', icon: UserRound }, { label: 'Credentials & sessions', icon: KeyRound }, { label: 'Settings', icon: Settings },
 ];
 const fmt = (d?: string | null) => d ? new Date(d).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'Not submitted';
 const titleCase = (s: string) => s.replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
@@ -33,16 +34,28 @@ export default function App() {
   const [authNeeded, setAuthNeeded] = useState(false);
   const [loginPassword, setLoginPassword] = useState('');
   const [loginBusy, setLoginBusy] = useState(false);
+  const inFlightRef = useRef(false);
   const load = useCallback(async () => {
+    if (inFlightRef.current) return;
+    inFlightRef.current = true;
     setLoading(true); setError('');
     try {
-      const [s, j, a, t] = await Promise.all([api.summary(), api.jobs(query), api.applications(query), api.tasks()]);
-      setSummary(s); setJobs(j.items); setApplications(a.items); setTasks(t.items);
+      const s = await api.summary();
+      setSummary(s);
+      setLoading(false);
+      // Load secondary workspace lists concurrently without blocking Overview shell
+      void Promise.allSettled([api.jobs(query), api.applications(query), api.tasks()]).then(([jr, ar, tr]) => {
+        if (jr.status === 'fulfilled') setJobs(jr.value.items);
+        if (ar.status === 'fulfilled') setApplications(ar.value.items);
+        if (tr.status === 'fulfilled') setTasks(tr.value.items);
+      });
     } catch (e) {
       if (e instanceof AuthRequiredError) { setAuthNeeded(true); setError(''); }
       else setError(e instanceof Error ? e.message : 'Could not load CareerOps data.');
+      setLoading(false);
+    } finally {
+      inFlightRef.current = false;
     }
-    finally { setLoading(false); }
   }, [query]);
   useEffect(() => { void load(); }, [load]);
   const act = async (work: () => Promise<unknown>) => { try { await work(); await load(); } catch (e) { if (e instanceof AuthRequiredError) setAuthNeeded(true); else setError(e instanceof Error ? e.message : 'Action failed.'); } };
@@ -77,6 +90,7 @@ export default function App() {
           {page === 'Tasks & approvals' && <Tasks data={tasks} onResolve={id => act(() => api.resolveTask(id))} />}
           {page === 'AI assistant' && <AIAssistant />}
           {page === 'My career profile' && <CandidateKnowledge />}
+          {page === 'Credentials & sessions' && <EmployerCredentials setError={setError} />}
           {page === 'Settings' && <ProfileSettings setError={setError}/>}
         </>}
         <footer><span>CareerOps <b>·</b> Precision in every application</span><span><i/> Local workspace <b>·</b> v0.1.0</span></footer>
@@ -86,7 +100,7 @@ export default function App() {
   </div>;
 }
 
-const descriptions: Record<Page, string> = { Overview: '', 'Job discovery': 'Explore and evaluate roles for your next move.', 'Employer coverage': 'See verified career sources, integration coverage, and access limitations.', Applications: 'Track every opportunity from preparation to outcome.', 'Tasks & approvals': 'Resolve open questions and continue your workflows.', 'AI assistant': 'Ask questions grounded in your saved CareerOps records.', 'My career profile': 'Review source-backed career facts and manage your current goals.', Settings: 'Manage your local profile, integrations, and data.' };
+const descriptions: Record<Page, string> = { Overview: '', 'Job discovery': 'Explore and evaluate roles for your next move.', 'Employer coverage': 'See verified career sources, integration coverage, and access limitations.', Applications: 'Track every opportunity from preparation to outcome.', 'Tasks & approvals': 'Resolve open questions and continue your workflows.', 'AI assistant': 'Ask questions grounded in your saved CareerOps records.', 'My career profile': 'Review source-backed career facts and manage your current goals.', 'Credentials & sessions': 'Manage locally encrypted employer credentials and reusable browser sessions.', Settings: 'Manage your local profile, integrations, and data.' };
 
 function LoginScreen({password,setPassword,onSubmit,busy,error}:{password:string;setPassword:(value:string)=>void;onSubmit:(event:FormEvent)=>void;busy:boolean;error:string}) {
   return <main className="login-screen"><form className="login-card" onSubmit={onSubmit}><div className="brand-mark login-mark"><Command size={18}/></div><span className="eyebrow">PRIVATE CAREER WORKSPACE</span><h1>Sign in to CareerOps</h1><p>Your candidate profile and application history are protected.</p><label>Workspace access password<input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required maxLength={512}/></label>{error&&<div className="alert"><CircleHelp size={16}/><span>{error}</span></div>}<button className="primary-button" disabled={busy}>{busy?'Signing in…':'Sign in'}</button><small>No public default account is configured.</small></form></main>;

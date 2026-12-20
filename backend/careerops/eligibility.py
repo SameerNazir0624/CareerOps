@@ -11,7 +11,7 @@ from typing import Any
 _NUMBER = r"(\d+(?:\.\d+)?)"
 MINIMUM_PATTERNS = (
     re.compile(rf"\b(?:minimum(?: of)?|at least)\s+{_NUMBER}\s*(?:\+\s*)?(?:years?|yrs?)\b", re.I),
-    re.compile(rf"\b{_NUMBER}\s*\+\s*(?:years?|yrs?)\s+(?:of\s+)?experience\b", re.I),
+    re.compile(rf"\b{_NUMBER}\s*\+\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[A-Za-z-]+\s+){{0,3}}experience\b", re.I),
 )
 RANGE_PATTERNS = (
     re.compile(rf"\b{_NUMBER}\s*(?:-|–|to)\s*{_NUMBER}\s*(?:years?|yrs?)(?:\s+of)?\s+experience\b", re.I),

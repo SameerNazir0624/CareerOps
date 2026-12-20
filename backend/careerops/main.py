@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import html
 import json
 import os
 import re
+import secrets
 import time
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
@@ -21,7 +24,7 @@ load_root_env(Path(__file__).resolve().parents[2] / ".env")
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import text
 
@@ -31,11 +34,15 @@ from .db import database_url, engine_for, migrate, session
 from .eligibility import evaluate_job, fact_map, required_years
 from .scam_risk import PERSONAL_EMAIL_PATTERN, assess_scam_risk
 from .application_materials import build_application_materials
+from .browser_executor import execute_browser_application
+from .browser_sessions import resume_browser_session, start_browser_session, submit_browser_session
+from .credential_vault import delete_credential, list_credentials, update_credential_state, upsert_credential
+from .portal_forms import inspect_portal_form, map_candidate_to_portal_fields
 from .referral_drafts import build_referral_draft
 from .integrations.ats import configured_boards
 from .integrations.discovery import refresh_configured_boards, refresh_summary, register_boards, register_employers, seed_development_fixtures
 from .knowledge_base import max_pdf_bytes
-from .knowledge_routes import router as knowledge_router
+from .knowledge_routes import reclassify_facts_for_threshold, router as knowledge_router
 from .openrouter import MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS, MAX_REQUESTS_PER_DAY, MAX_TOKENS_PER_DAY, MODEL, ProviderError, interpret_job, send_free_chat
 
 last_refresh_at = 0.0
@@ -45,6 +52,8 @@ last_refresh_at = 0.0
 async def lifespan(_: FastAPI):
     validate_auth_config()
     migrate()
+    with session() as db:
+        reclassify_facts_for_threshold(db)
     register_boards()
     register_employers()
     if os.environ.get("CAREEROPS_SEED_FIXTURES", "false").lower() == "true":
@@ -863,7 +872,7 @@ def _verified_claims(facts: dict[str, dict]) -> dict[str, dict]:
 def _workflow_job(db, job_id: int | None, user_job_id: int | None) -> tuple[dict, str]:
     if job_id is not None:
         row = db.execute(text("""SELECT j.id,j.external_id,j.title,j.location,j.employment_type,j.description,j.posting_url,j.posted_at,j.fetched_at,j.source_kind,
-          j.source_provider,j.status,c.name AS company FROM jobs j JOIN companies c ON c.id=j.company_id WHERE j.id=:id"""), {"id": job_id}).mappings().first()
+          j.source_provider,j.source_board_id,j.status,c.name AS company FROM jobs j JOIN companies c ON c.id=j.company_id WHERE j.id=:id"""), {"id": job_id}).mappings().first()
         if not row:
             raise HTTPException(404, "Job not found")
         if row["source_kind"] != "live":
@@ -1031,6 +1040,559 @@ def prepare_referral_draft(workflow_id: int, body: ReferralDraftInput, owner_id:
             "source": body.source_url, "now": now})
         row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
     return {"workflow": _workflow_dict(row), "referral_draft": referral}
+
+
+@private.post("/application-workflows/{workflow_id}/portal-prefill")
+async def inspect_and_prefill_portal(workflow_id: int, owner_id: str = Depends(require_access)) -> dict:
+    """Inspect public portal form fields and map verified candidate facts for manual review; never auto-submit."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
+        facts = fact_map(_candidate_facts(db, owner_id))
+        kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
+        primary_doc = db.execute(text("SELECT id,original_filename,file_size FROM candidate_documents WHERE owner_id=:owner AND is_current=TRUE ORDER BY is_primary DESC,id DESC LIMIT 1"), {"owner": owner_id}).mappings().first()
+
+    inspected = await inspect_portal_form(job)
+    mapped = map_candidate_to_portal_fields(
+        inspected["fields"],
+        dict(profile) if profile else {"display_name": ""},
+        facts,
+        [dict(r) for r in kb_rows],
+        dict(primary_doc) if primary_doc else None,
+    )
+    portal_prefill = {**inspected, **mapped, "inspected_at": now, "candidate_approved": False}
+    with session() as db:
+        draft = json.loads(workflow["draft_data"] or "{}")
+        draft["portal_prefill"] = portal_prefill
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'portal_prefill_prepared',:status,:detail,:now,'system','not_applicable')"), {
+            "id": workflow_id, "status": workflow["status"],
+            "detail": f"Portal form inspection ({inspected['portal_status']}): {len(mapped['mapped_fields'])} field(s), {len(mapped['missing_required_fields'])} missing required.",
+            "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "portal_prefill": portal_prefill}
+
+
+class BrowserApplyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    auto_submit: bool = False
+    reviewed_answers: dict[str, str] = Field(default_factory=dict, max_length=30)
+
+
+@private.post("/application-workflows/{workflow_id}/browser-apply")
+async def run_browser_apply(workflow_id: int, body: BrowserApplyInput, owner_id: str = Depends(require_access)) -> dict:
+    """Execute a real visible-browser application run with strict eligibility, safety, and idempotency guards."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        prev_exec = draft.get("browser_execution") if isinstance(draft.get("browser_execution"), dict) else {}
+        if workflow["status"] == "candidate_reported_submitted" or prev_exec.get("submission_state") == "submitted":
+            raise HTTPException(409, "Application has already been submitted; duplicate submission is blocked.")
+        if prev_exec.get("submission_state") == "uncertain_submission_requires_verification":
+            raise HTTPException(409, "Previous submission outcome was uncertain; verify portal status before retrying.")
+
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        facts = fact_map(_candidate_facts(db, owner_id))
+        evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
+        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+            raise HTTPException(409, "Browser application requires an eligible or potentially eligible job.")
+        risk = assess_scam_risk(job)
+        if risk["risk_level"] == "high_risk":
+            raise HTTPException(409, "Browser application blocked due to high scam-risk warnings.")
+
+        portal_url = str(job.get("application_url") or job.get("posting_url") or "").strip()
+        if not portal_url or urlsplit(portal_url).scheme != "https":
+            raise HTTPException(422, "Valid HTTPS employer application URL is required.")
+
+        profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
+        kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
+        primary_doc = db.execute(text("SELECT id,original_filename,content_type,file_size,checksum,version,content FROM candidate_documents WHERE owner_id=:owner AND is_current=TRUE ORDER BY is_primary DESC,id DESC LIMIT 1"), {"owner": owner_id}).mappings().first()
+
+    result = await asyncio.to_thread(
+        execute_browser_application,
+        portal_url=portal_url,
+        profile=dict(profile) if profile else {"display_name": ""},
+        facts=facts,
+        knowledge_facts=[dict(r) for r in kb_rows],
+        reviewed_answers=body.reviewed_answers,
+        resume_doc=dict(primary_doc) if primary_doc else None,
+        auto_submit=body.auto_submit,
+        run_id=f"wf_{workflow_id}",
+    )
+
+    execution_record = {
+        **result,
+        "portal_url": portal_url,
+        "executed_at": now,
+        "resume_document_id": primary_doc["id"] if primary_doc else None,
+        "resume_version": primary_doc["version"] if primary_doc else None,
+        "resume_checksum": primary_doc["checksum"] if primary_doc else None,
+    }
+    new_status = "candidate_reported_submitted" if result.get("submission_state") == "submitted" else workflow["status"]
+    with session() as db:
+        draft["browser_execution"] = execution_record
+        db.execute(text("UPDATE application_workflows SET status=:status,draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "status": new_status, "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,evidence_url,occurred_at,reported_by,verification_status) VALUES(:id,:etype,:status,:detail,:url,:now,'system',:ver)"), {
+            "id": workflow_id,
+            "etype": "browser_application_submitted" if new_status == "candidate_reported_submitted" else "browser_application_run",
+            "status": new_status,
+            "detail": f"Browser run status={result.get('status')}; filled={len(result.get('filled_fields', []))}; resume={result.get('resume_attached_filename') or 'none'}.",
+            "url": portal_url,
+            "now": now,
+            "ver": "portal_confirmed" if new_status == "candidate_reported_submitted" else "not_applicable",
+        })
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "browser_execution": execution_record}
+
+
+@private.post("/application-workflows/{workflow_id}/browser-start")
+async def start_workflow_browser(workflow_id: int, body: BrowserApplyInput, owner_id: str = Depends(require_access)) -> dict:
+    """Launch a persistent visible browser session; pause if employer SSO/login is required."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        prev_exec = draft.get("browser_execution") if isinstance(draft.get("browser_execution"), dict) else {}
+        if workflow["status"] == "candidate_reported_submitted" or prev_exec.get("submission_state") == "submitted":
+            raise HTTPException(409, "Application has already been submitted; duplicate submission is blocked.")
+        if prev_exec.get("submission_state") == "uncertain_submission_requires_verification":
+            raise HTTPException(409, "Previous submission outcome was uncertain; verify portal status before retrying.")
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        facts = fact_map(_candidate_facts(db, owner_id))
+        evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
+        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+            raise HTTPException(409, "Browser application requires an eligible or potentially eligible job.")
+        if assess_scam_risk(job)["risk_level"] == "high_risk":
+            raise HTTPException(409, "Browser application blocked due to high scam-risk warnings.")
+        portal_url = str(job.get("application_url") or job.get("posting_url") or "").strip()
+        if not portal_url or urlsplit(portal_url).scheme != "https":
+            raise HTTPException(422, "Valid HTTPS employer application URL is required.")
+        profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
+        kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
+        primary_doc = db.execute(text("SELECT id,original_filename,content_type,file_size,checksum,version,content FROM candidate_documents WHERE owner_id=:owner AND is_current=TRUE ORDER BY is_primary DESC,id DESC LIMIT 1"), {"owner": owner_id}).mappings().first()
+
+    payload = {
+        "profile": dict(profile) if profile else {"display_name": ""},
+        "facts": facts,
+        "knowledge_facts": [dict(r) for r in kb_rows],
+        "reviewed_answers": body.reviewed_answers,
+        "resume_doc": dict(primary_doc) if primary_doc else None,
+    }
+    result = await asyncio.to_thread(start_browser_session, owner_id, workflow_id, portal_url, payload)
+    execution_record = {
+        **result, "portal_url": portal_url, "executed_at": now,
+        "resume_document_id": primary_doc["id"] if primary_doc else None,
+        "resume_version": primary_doc["version"] if primary_doc else None,
+        "resume_checksum": primary_doc["checksum"] if primary_doc else None,
+    }
+    with session() as db:
+        draft["browser_execution"] = execution_record
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {"draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,evidence_url,occurred_at,reported_by,verification_status) VALUES(:id,'browser_session_started',:status,:detail,:url,:now,'system','not_applicable')"), {
+            "id": workflow_id, "status": workflow["status"], "detail": f"Browser session status={result.get('status')}", "url": portal_url, "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "browser_execution": execution_record}
+
+
+@private.post("/application-workflows/{workflow_id}/browser-resume")
+async def resume_workflow_browser(workflow_id: int, body: BrowserApplyInput, owner_id: str = Depends(require_access)) -> dict:
+    """Resume the paused browser session after user login; inspect, fill, attach active resume, and stop before Submit."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        facts = fact_map(_candidate_facts(db, owner_id))
+        profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
+        kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
+        primary_doc = db.execute(text("SELECT id,original_filename,content_type,file_size,checksum,version,content FROM candidate_documents WHERE owner_id=:owner AND is_current=TRUE ORDER BY is_primary DESC,id DESC LIMIT 1"), {"owner": owner_id}).mappings().first()
+
+    payload = {
+        "profile": dict(profile) if profile else {"display_name": ""},
+        "facts": facts,
+        "knowledge_facts": [dict(r) for r in kb_rows],
+        "reviewed_answers": body.reviewed_answers,
+        "resume_doc": dict(primary_doc) if primary_doc else None,
+    }
+    result = await asyncio.to_thread(resume_browser_session, owner_id, workflow_id, payload)
+    execution_record = {
+        **result, "executed_at": now,
+        "resume_document_id": primary_doc["id"] if primary_doc else None,
+        "resume_version": primary_doc["version"] if primary_doc else None,
+        "resume_checksum": primary_doc["checksum"] if primary_doc else None,
+    }
+    with session() as db:
+        draft["browser_execution"] = execution_record
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {"draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'browser_session_resumed',:status,:detail,:now,'system','not_applicable')"), {
+            "id": workflow_id, "status": workflow["status"], "detail": f"Resumed browser session: status={result.get('status')}; filled={len(result.get('filled_fields', []))}; resume={result.get('resume_attached_filename') or 'none'}.", "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "browser_execution": execution_record}
+
+
+class BrowserSubmitApprovalInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirm_submit: bool = False
+
+
+@private.post("/application-workflows/{workflow_id}/browser-submit")
+async def submit_workflow_browser(workflow_id: int, body: BrowserSubmitApprovalInput, owner_id: str = Depends(require_access)) -> dict:
+    """Submit an explicitly approved, prefilled, and validated browser session."""
+    if not body.confirm_submit:
+        raise HTTPException(409, "Explicit confirm_submit=true approval is required before clicking Submit.")
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        prev = draft.get("browser_execution") if isinstance(draft.get("browser_execution"), dict) else {}
+        if workflow["status"] == "candidate_reported_submitted" or prev.get("submission_state") == "submitted":
+            raise HTTPException(409, "Application has already been submitted; duplicate submission is blocked.")
+        if prev.get("submission_state") == "uncertain_submission_requires_verification":
+            raise HTTPException(409, "Previous submission outcome was uncertain; verify portal status before retrying.")
+        if prev.get("status") != "filled_ready_for_review":
+            raise HTTPException(409, "Browser form must be filled and validated (filled_ready_for_review) before submitting.")
+
+    result = await asyncio.to_thread(submit_browser_session, owner_id, workflow_id)
+    new_status = "candidate_reported_submitted" if result.get("submission_state") == "submitted" else workflow["status"]
+    execution_record = {**prev, **result, "submitted_at": now}
+    with session() as db:
+        draft["browser_execution"] = execution_record
+        db.execute(text("UPDATE application_workflows SET status=:status,draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "status": new_status, "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'browser_application_submitted',:status,:detail,:now,'candidate',:ver)"), {
+            "id": workflow_id, "status": new_status,
+            "detail": f"Approved browser submission result: status={result.get('status')}; ref={result.get('confirmation_reference') or 'none'}.",
+            "now": now, "ver": "portal_confirmed" if new_status == "candidate_reported_submitted" else "not_applicable"})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "browser_execution": execution_record}
+
+
+class EmployerCredentialCreateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    employer: str = Field(min_length=1, max_length=160)
+    domain: str = Field(min_length=3, max_length=200)
+    username: str = Field(min_length=1, max_length=255)
+    password: str = Field(min_length=1, max_length=512)
+    enabled: bool = True
+
+
+class EmployerCredentialUpdateInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool | None = None
+    username: str | None = Field(default=None, min_length=1, max_length=255)
+    password: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+@private.get("/credentials")
+def get_employer_credentials(owner_id: str = Depends(require_access)) -> dict:
+    if os.name != "nt":
+        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
+    items = list_credentials(owner_id)
+    return {"items": items, "count": len(items)}
+
+
+@private.post("/credentials")
+def save_employer_credential(body: EmployerCredentialCreateInput, owner_id: str = Depends(require_access)) -> dict:
+    if os.name != "nt":
+        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
+    item = upsert_credential(owner_id, employer=body.employer, domain=body.domain, username=body.username, password=body.password, enabled=body.enabled)
+    return {"item": item}
+
+
+@private.patch("/credentials/{cred_id}")
+def patch_employer_credential(cred_id: str, body: EmployerCredentialUpdateInput, owner_id: str = Depends(require_access)) -> dict:
+    if os.name != "nt":
+        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
+    item = update_credential_state(owner_id, cred_id, enabled=body.enabled, password=body.password, username=body.username)
+    if not item:
+        raise HTTPException(404, "Employer credential not found")
+    return {"item": item}
+
+
+@private.delete("/credentials/{cred_id}")
+def remove_employer_credential(cred_id: str, owner_id: str = Depends(require_access)) -> dict:
+    if os.name != "nt":
+        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
+    if not delete_credential(owner_id, cred_id):
+        raise HTTPException(404, "Employer credential not found")
+    return {"deleted": True}
+
+
+class LocalDevicePairInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    device_name: str = Field(min_length=2, max_length=160)
+
+
+class LocalPairExchangeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    pairing_code: str = Field(min_length=16, max_length=200)
+
+
+class LocalTaskQueueInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    device_id: int = Field(ge=1)
+    action: Literal["start", "resume", "submit"] = "start"
+    reviewed_answers: dict[str, str] = Field(default_factory=dict, max_length=30)
+
+
+class LocalTaskReportInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    status: str = Field(min_length=2, max_length=64)
+    submission_state: str = Field(default="not_submitted", max_length=64)
+    reason: str | None = Field(default=None, max_length=600)
+    confirmation_reference: str | None = Field(default=None, max_length=120)
+    inspected_fields: list[dict] = Field(default_factory=list, max_length=60)
+    filled_fields: list[str] = Field(default_factory=list, max_length=60)
+    missing_required_fields: list[str] = Field(default_factory=list, max_length=60)
+    resume_attached_filename: str | None = Field(default=None, max_length=255)
+    trace: list[dict] = Field(default_factory=list, max_length=40)
+
+
+def _require_device(request: Request) -> dict:
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        raise HTTPException(401, "Local device token required.")
+    token = auth[7:].strip()
+    if not token:
+        raise HTTPException(401, "Local device token required.")
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    now = utc_now()
+    with session() as db:
+        dev = db.execute(text("SELECT id,owner_id,device_name,scopes,revoked FROM local_devices WHERE token_hash=:h"), {"h": token_hash}).mappings().first()
+        if not dev:
+            raise HTTPException(401, "Invalid local device token.")
+        if dev["revoked"]:
+            raise HTTPException(403, "Local device has been revoked.")
+        db.execute(text("UPDATE local_devices SET last_seen_at=:now WHERE id=:id"), {"now": now, "id": dev["id"]})
+        return dict(dev)
+
+
+@private.post("/local-agent/pair")
+def pair_local_device(body: LocalDevicePairInput, owner_id: str = Depends(require_access)) -> dict:
+    """Issue a short-lived (10 min), one-time, owner-bound pairing code."""
+    raw_code = secrets.token_urlsafe(24)
+    code_hash = hashlib.sha256(raw_code.encode("utf-8")).hexdigest()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    expires_at = (now_dt + timedelta(minutes=10)).isoformat()
+    scopes = "tasks:read,tasks:report,documents:read"
+    with session() as db:
+        db.execute(text("""INSERT INTO local_pairing_codes(owner_id,device_name,code_hash,scopes,expires_at,used,created_at)
+            VALUES(:owner,:name,:hash,:scopes,:exp,FALSE,:now)"""), {
+            "owner": owner_id, "name": body.device_name.strip(), "hash": code_hash, "scopes": scopes, "exp": expires_at, "now": now,
+        })
+    return {"pairing_code": raw_code, "device_name": body.device_name.strip(), "scopes": scopes.split(","), "expires_at": expires_at}
+
+
+@app.post("/api/local-agent/exchange")
+def exchange_pairing_code(body: LocalPairExchangeInput) -> dict:
+    """Exchange a valid, unexpired, unused pairing code for a 256-bit device token (stored as SHA-256 hash only)."""
+    code_hash = hashlib.sha256(body.pairing_code.strip().encode("utf-8")).hexdigest()
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    with session() as db:
+        row = db.execute(text("""UPDATE local_pairing_codes SET used=TRUE
+            WHERE code_hash=:h AND used=FALSE AND expires_at>:now
+            RETURNING owner_id,device_name,scopes"""), {"h": code_hash, "now": now}).mappings().first()
+        if not row:
+            raise HTTPException(401, "Pairing code is invalid, expired, or already used.")
+        device_id = db.execute(text("""INSERT INTO local_devices(owner_id,device_name,token_hash,scopes,revoked,created_at)
+            VALUES(:owner,:name,:hash,:scopes,FALSE,:now) RETURNING id"""), {
+            "owner": row["owner_id"], "name": row["device_name"], "hash": token_hash, "scopes": row["scopes"], "now": now,
+        }).scalar_one()
+    return {"device_id": device_id, "device_name": row["device_name"], "scopes": row["scopes"].split(","), "device_token": raw_token, "created_at": now}
+
+
+@private.post("/local-agent/devices/{device_id}/rotate")
+def rotate_local_device_token(device_id: int, owner_id: str = Depends(require_access)) -> dict:
+    """Rotate a paired device's bearer token, invalidating the previous token immediately."""
+    raw_token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
+    with session() as db:
+        res = db.execute(text("UPDATE local_devices SET token_hash=:h WHERE id=:id AND owner_id=:owner AND revoked=FALSE"), {
+            "h": token_hash, "id": device_id, "owner": owner_id,
+        })
+        if res.rowcount == 0:
+            raise HTTPException(404, "Active local device not found")
+    return {"device_id": device_id, "device_token": raw_token}
+
+
+@private.get("/local-agent/devices")
+def list_local_devices(owner_id: str = Depends(require_access)) -> dict:
+    with session() as db:
+        rows = db.execute(text("SELECT id,device_name,scopes,revoked,created_at,last_seen_at FROM local_devices WHERE owner_id=:owner ORDER BY id DESC"), {"owner": owner_id}).mappings().all()
+    return {"items": [dict(r) for r in rows], "count": len(rows)}
+
+
+@private.post("/local-agent/devices/{device_id}/revoke")
+def revoke_local_device(device_id: int, owner_id: str = Depends(require_access)) -> dict:
+    with session() as db:
+        res = db.execute(text("UPDATE local_devices SET revoked=TRUE WHERE id=:id AND owner_id=:owner"), {"id": device_id, "owner": owner_id})
+        if res.rowcount == 0:
+            raise HTTPException(404, "Local device not found")
+    return {"revoked": True, "device_id": device_id}
+
+
+@private.post("/application-workflows/{workflow_id}/queue-local-task")
+def queue_local_browser_task(workflow_id: int, body: LocalTaskQueueInput, owner_id: str = Depends(require_access)) -> dict:
+    now = utc_now()
+    with session() as db:
+        dev = db.execute(text("SELECT id,revoked FROM local_devices WHERE id=:id AND owner_id=:owner"), {"id": body.device_id, "owner": owner_id}).mappings().first()
+        if not dev:
+            raise HTTPException(404, "Paired local device not found")
+        if dev["revoked"]:
+            raise HTTPException(409, "Cannot queue task for a revoked local device.")
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        prev = draft.get("browser_execution") if isinstance(draft.get("browser_execution"), dict) else {}
+        if body.action == "submit" and prev.get("status") != "filled_ready_for_review":
+            raise HTTPException(409, "Form must be filled and validated before queueing submit.")
+        if workflow["status"] == "candidate_reported_submitted" or prev.get("submission_state") == "submitted":
+            raise HTTPException(409, "Application already submitted.")
+        job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        facts = fact_map(_candidate_facts(db, owner_id))
+        if evaluate_job(job, facts, _career_preferences(db, owner_id))["eligibility"] not in {"eligible", "potentially_eligible"}:
+            raise HTTPException(409, "Job is not eligible.")
+        portal_url = str(job.get("application_url") or job.get("posting_url") or "").strip()
+        profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
+        kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
+        primary_doc = db.execute(text("SELECT id,original_filename,version,checksum FROM candidate_documents WHERE owner_id=:owner AND is_current=TRUE ORDER BY is_primary DESC,id DESC LIMIT 1"), {"owner": owner_id}).mappings().first()
+        payload = {
+            "profile": dict(profile) if profile else {"display_name": ""},
+            "facts": facts,
+            "knowledge_facts": [dict(r) for r in kb_rows],
+            "reviewed_answers": body.reviewed_answers,
+            "resume_meta": dict(primary_doc) if primary_doc else None,
+        }
+        task_id = db.execute(text("""INSERT INTO local_browser_tasks(owner_id,device_id,workflow_id,action,portal_url,payload_json,status,created_at,updated_at)
+            VALUES(:owner,:dev,:wf,:act,:url,:payload,'pending',:now,:now) RETURNING id"""), {
+            "owner": owner_id, "dev": body.device_id, "wf": workflow_id, "act": body.action,
+            "url": portal_url, "payload": json.dumps(payload, ensure_ascii=False), "now": now,
+        }).scalar_one()
+    return {"task_id": task_id, "status": "pending", "action": body.action, "workflow_id": workflow_id}
+
+
+@app.get("/api/local-agent/tasks/next")
+def claim_next_local_task(device: dict = Depends(_require_device)) -> dict:
+    if "tasks:read" not in device["scopes"].split(","):
+        raise HTTPException(403, "Device lacks tasks:read scope.")
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    lease_expires = (now_dt + timedelta(minutes=10)).isoformat()
+    with session() as db:
+        row = db.execute(text("""UPDATE local_browser_tasks
+            SET status='claimed',lease_expires_at=:lease,updated_at=:now
+            WHERE id=(
+                SELECT id FROM local_browser_tasks
+                WHERE owner_id=:owner AND device_id=:dev
+                  AND (status='pending' OR (status='claimed' AND lease_expires_at IS NOT NULL AND lease_expires_at<:now))
+                ORDER BY id LIMIT 1
+            )
+            RETURNING id,workflow_id,action,portal_url,payload_json"""), {
+            "owner": device["owner_id"], "dev": device["id"], "lease": lease_expires, "now": now,
+        }).mappings().first()
+        if not row:
+            return {"task": None}
+        payload = json.loads(row["payload_json"])
+        resume_meta = payload.get("resume_meta")
+        if resume_meta and resume_meta.get("id") and "documents:read" in device["scopes"].split(","):
+            doc = db.execute(text("SELECT id,original_filename,content FROM candidate_documents WHERE id=:id AND owner_id=:owner"), {
+                "id": resume_meta["id"], "owner": device["owner_id"],
+            }).mappings().first()
+            if doc:
+                import base64
+                payload["resume_doc_b64"] = base64.b64encode(bytes(doc["content"])).decode("ascii")
+                payload["resume_filename"] = doc["original_filename"]
+        return {"task": {"id": row["id"], "workflow_id": row["workflow_id"], "action": row["action"], "portal_url": row["portal_url"], "payload": payload, "lease_expires_at": lease_expires}}
+
+
+@app.get("/api/local-agent/documents/{document_id}/content")
+def download_local_agent_document(document_id: int, device: dict = Depends(_require_device)):
+    if "documents:read" not in device["scopes"].split(","):
+        raise HTTPException(403, "Device lacks documents:read scope.")
+    with session() as db:
+        row = db.execute(text("SELECT original_filename,content FROM candidate_documents WHERE id=:id AND owner_id=:owner"), {
+            "id": document_id, "owner": device["owner_id"],
+        }).first()
+    if not row:
+        raise HTTPException(404, "Document not found.")
+    return Response(content=bytes(row[1]), media_type="application/pdf")
+
+
+@app.post("/api/local-agent/tasks/{task_id}/report")
+def report_local_task(task_id: int, body: LocalTaskReportInput, device: dict = Depends(_require_device)) -> dict:
+    if "tasks:report" not in device["scopes"].split(","):
+        raise HTTPException(403, "Device lacks tasks:report scope.")
+    now = utc_now()
+    with session() as db:
+        task = db.execute(text("SELECT id,workflow_id,owner_id,device_id,status,result_json FROM local_browser_tasks WHERE id=:id AND owner_id=:owner AND device_id=:dev"), {
+            "id": task_id, "owner": device["owner_id"], "dev": device["id"],
+        }).mappings().first()
+        if not task:
+            raise HTTPException(404, "Local task not found")
+        if task["status"] == body.status and task["result_json"]:
+            return {"recorded": True, "idempotent": True, "task_id": task_id, "status": body.status}
+        result_data = body.model_dump()
+        db.execute(text("UPDATE local_browser_tasks SET status=:status,lease_expires_at=NULL,result_json=:res,updated_at=:now WHERE id=:id"), {
+            "status": body.status, "res": json.dumps(result_data, ensure_ascii=False), "now": now, "id": task_id,
+        })
+        wf = db.execute(text("SELECT status,draft_data FROM application_workflows WHERE id=:id"), {"id": task["workflow_id"]}).mappings().first()
+        if wf:
+            draft = json.loads(wf["draft_data"] or "{}")
+            draft["browser_execution"] = {**result_data, "executed_at": now, "executed_via": "local_windows_agent"}
+            new_wf_status = "candidate_reported_submitted" if body.submission_state == "submitted" else wf["status"]
+            db.execute(text("UPDATE application_workflows SET status=:st,draft_data=:draft,updated_at=:now WHERE id=:id"), {
+                "st": new_wf_status, "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": task["workflow_id"],
+            })
+            db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'local_agent_execution',:st,:det,:now,'system',:ver)"), {
+                "id": task["workflow_id"], "st": new_wf_status,
+                "det": f"Local Windows agent reported status={body.status}; filled={len(body.filled_fields)}; resume={body.resume_attached_filename or 'none'}.",
+                "now": now, "ver": "portal_confirmed" if new_wf_status == "candidate_reported_submitted" else "not_applicable",
+            })
+    return {"recorded": True, "idempotent": False, "task_id": task_id, "status": body.status}
+
+
+@private.post("/application-workflows/{workflow_id}/portal-approve")
+def approve_portal_prefill(workflow_id: int) -> dict:
+    """Record explicit candidate approval of the prefilled application before opening the portal for final submission."""
+    now = utc_now()
+    with session() as db:
+        workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
+        if not workflow:
+            raise HTTPException(404, "Application workflow not found")
+        draft = json.loads(workflow["draft_data"] or "{}")
+        prefill = draft.get("portal_prefill")
+        if not isinstance(prefill, dict):
+            raise HTTPException(409, "Inspect and prepare portal prefill before approving.")
+        prefill["candidate_approved"] = True
+        prefill["approved_at"] = now
+        draft["portal_prefill"] = prefill
+        db.execute(text("UPDATE application_workflows SET draft_data=:draft,updated_at=:now WHERE id=:id"), {
+            "draft": json.dumps(draft, ensure_ascii=False), "now": now, "id": workflow_id})
+        db.execute(text("INSERT INTO workflow_events(workflow_id,event_type,status,detail,occurred_at,reported_by,verification_status) VALUES(:id,'portal_prefill_approved',:status,:detail,:now,'candidate','not_applicable')"), {
+            "id": workflow_id, "status": workflow["status"],
+            "detail": "Candidate approved prefilled portal fields for manual final submission; portal confirmation still required to record submission.",
+            "now": now})
+        row = db.execute(text("SELECT id,status,draft_data,missing_fields,created_at,updated_at FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().one()
+    return {"workflow": _workflow_dict(row), "portal_prefill": prefill}
 
 
 @private.patch("/application-workflows/{workflow_id}")

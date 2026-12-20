@@ -91,7 +91,9 @@ def test_pdf_upload_extracts_source_backed_facts_and_stores_document(client):
     assert employment["value"]["start_date"] == "January 2024"
     assert employment["source_document_id"] == result["document"]["id"]
     assert "Data Engineer | Acme Data" in employment["evidence_text"]
-    assert all(0 <= fact["confidence"] <= 1 and fact["review_status"] == "extracted" for fact in facts)
+    assert all(0 <= fact["confidence"] <= 1 for fact in facts)
+    assert all(fact["review_status"] == ("verified" if fact["confidence"] >= 0.70 else "extracted") for fact in facts)
+    assert result["summary"]["extracted_count"] == len(facts)
     assert client.get(f"/api/candidate-knowledge/documents/{result['document']['id']}/content").content.startswith(b"%PDF-")
 
 
@@ -202,7 +204,8 @@ def test_verified_knowledge_and_preferences_feed_matching_and_application_drafts
 
 
 def test_assistant_context_labels_verified_and_unverified_facts_and_excludes_contact_by_default(client):
-    document = upload(client, pdf_with_text(resume_text())).json()
+    text = resume_text() + "\nExperience\n2022 - Present\nData migration work"
+    document = upload(client, pdf_with_text(text)).json()
     python_fact = next(fact for fact in document["facts"] if fact["fact_key"] == "skill:python")
     client.patch(f"/api/candidate-knowledge/facts/{python_fact['id']}/review", json={"status":"verified"})
     client.put("/api/candidate-knowledge/preferences", json={"primary_roles":["Data Engineer"],"salary_minimum":100000})
@@ -252,5 +255,114 @@ def test_database_reopens_with_documents_facts_preferences_and_primary_resume(cl
         docs = connection.exec_driver_sql("SELECT COUNT(*) FROM candidate_documents").scalar_one()
         facts = connection.exec_driver_sql("SELECT COUNT(*) FROM candidate_knowledge_facts WHERE review_status='verified'").scalar_one()
         prefs = connection.exec_driver_sql("SELECT preferences_json FROM career_preferences WHERE owner_id='local-development'").scalar_one()
-    assert docs == 1 and facts == 1 and 'Pune' in prefs
+    assert docs == 1 and facts >= 1 and 'Pune' in prefs
     assert client.get("/api/candidate-knowledge").json()["documents"][0]["is_primary"] is True
+
+
+def test_confirmed_resume_facts_autofill_profile_without_overwriting_manual_verified_facts(client):
+    document = upload(client, pdf_with_text(resume_text()), primary=True).json()
+    # Before confirmation, profile remains empty
+    assert client.get("/api/candidate/profile").json()["profile"]["display_name"] == ""
+
+    # Confirm personal name and python skill
+    name_fact = next(f for f in document["facts"] if f["fact_key"] == "personal.name")
+    py_fact = next(f for f in document["facts"] if f["fact_key"] == "skill:python")
+    assert client.patch(f"/api/candidate-knowledge/facts/{name_fact['id']}/review", json={"status": "verified"}).status_code == 200
+    assert client.patch(f"/api/candidate-knowledge/facts/{py_fact['id']}/review", json={"status": "verified"}).status_code == 200
+
+    profile = client.get("/api/candidate/profile").json()
+    assert profile["profile"]["display_name"] != ""
+    assert "Python" in profile["facts"]["skills"]["value"]
+    assert profile["facts"]["skills"]["verification_status"] == "verified"
+
+    # Manually edit and verify skills (e.g. Data Engineer skills with spaces)
+    client.put("/api/candidate/profile", json={
+        "display_name": "Candidate Edited",
+        "target_roles": ["Data Engineer", "AWS Data Engineer"],
+        "preferred_locations": ["Mumbai", "Pune"],
+        "skills": ["Python", "SQL", "Snowflake"],
+        "verified_facts": ["skills"],
+    })
+    # Autofill must NOT overwrite manually verified skills or display_name
+    autofill = client.post("/api/candidate-knowledge/autofill-profile").json()
+    assert "skills" not in autofill["updated_fields"]
+    assert "display_name" not in autofill["updated_fields"]
+
+    dispose_engines()
+    persisted = client.get("/api/candidate/profile").json()
+    assert persisted["profile"]["display_name"] == "Candidate Edited"
+    assert persisted["facts"]["target_roles"]["value"] == ["Data Engineer", "AWS Data Engineer"]
+    assert persisted["facts"]["preferred_locations"]["value"] == ["Mumbai", "Pune"]
+    assert persisted["facts"]["skills"]["value"] == ["Python", "SQL", "Snowflake"]
+
+
+def test_confidence_tiers_bulk_review_and_inline_correction(client):
+    text = "Jordan Lee\nSummary\nData Engineer with 1.5 years of experience.\nExperience\n2023 - Present\nBuilt ETL."
+    uploaded = upload(client, pdf_with_text(text), primary=True).json()
+    summary = uploaded["summary"]
+    assert summary["pending_count"] >= 1
+    by_key = {f["fact_key"]: f for f in uploaded["facts"]}
+    assert by_key["personal.name"]["acceptance_tier"] == "pending_review"
+    assert by_key["personal.name"]["review_status"] == "extracted"
+    # 70-89.99% is automatically accepted as resume-supported (verified) without confirmation
+    assert by_key["experience.total_years"]["acceptance_tier"] == "auto_accepted"
+    assert by_key["experience.total_years"]["review_status"] == "verified"
+
+    prof = client.get("/api/candidate/profile").json()
+    assert prof["facts"]["years_experience"]["value"] == 1.5
+    assert prof["facts"]["years_experience"]["verification_status"] == "verified"
+    assert prof["facts"]["years_experience"]["source"] == "confirmed_resume_fact"
+
+    name_fact = by_key["personal.name"]
+    bulk = client.post("/api/candidate-knowledge/facts/bulk-review", json={
+        "action": "verify",
+        "fact_ids": [name_fact["id"]],
+        "edits": [{"fact_id": name_fact["id"], "correction": "Jordan A. Lee"}],
+    })
+    assert bulk.status_code == 200
+    assert bulk.json()["updated_count"] >= 1
+    updated_fact = next(f for f in bulk.json()["facts"] if f["id"] == name_fact["id"])
+    assert updated_fact["review_status"] == "verified"
+    assert updated_fact["value"] == {"correction": "Jordan A. Lee"}
+
+    # Re-uploading identical resume must be a duplicate no-op and preserve reviewed facts
+    dup = upload(client, pdf_with_text(text), primary=True).json()
+    assert dup["duplicate"] is True
+    assert client.get("/api/candidate/profile").json()["facts"]["years_experience"]["verification_status"] == "verified"
+
+
+def test_confidence_threshold_boundaries_and_idempotent_reclassification(client):
+    from sqlalchemy import text
+    from careerops.knowledge_routes import _insert_facts_batch, reclassify_facts_for_threshold
+
+    doc = upload(client, pdf_with_text("Boundary Test"), primary=True).json()["document"]
+    now = "2026-12-20T00:00:00+00:00"
+    boundary_facts = [
+        {"category": "skill", "fact_key": "skill:below", "value": {"name": "Below70"}, "evidence_text": "Below70", "extraction_method": "deterministic_pdf", "confidence": 0.6999},
+        {"category": "skill", "fact_key": "skill:at70", "value": {"name": "At70"}, "evidence_text": "At70", "extraction_method": "deterministic_pdf", "confidence": 0.70},
+        {"category": "skill", "fact_key": "skill:at75", "value": {"name": "At75"}, "evidence_text": "At75", "extraction_method": "deterministic_pdf", "confidence": 0.75},
+        {"category": "skill", "fact_key": "skill:at89", "value": {"name": "At89"}, "evidence_text": "At89", "extraction_method": "deterministic_pdf", "confidence": 0.89},
+        {"category": "skill", "fact_key": "skill:at8999", "value": {"name": "At8999"}, "evidence_text": "At8999", "extraction_method": "deterministic_pdf", "confidence": 0.8999},
+        {"category": "skill", "fact_key": "skill:at90", "value": {"name": "At90"}, "evidence_text": "At90", "extraction_method": "deterministic_pdf", "confidence": 0.90},
+    ]
+    with engine_for().begin() as db:
+        _insert_facts_batch(db, "local-development", doc["id"], boundary_facts, now)
+
+    facts = {f["fact_key"]: f for f in client.get("/api/candidate-knowledge").json()["facts"]}
+    assert facts["skill:below"]["review_status"] == "extracted"
+    assert facts["skill:at70"]["review_status"] == "verified"
+    assert facts["skill:at75"]["review_status"] == "verified"
+    assert facts["skill:at89"]["review_status"] == "verified"
+    assert facts["skill:at8999"]["review_status"] == "verified"
+    assert facts["skill:at90"]["review_status"] == "verified"
+
+    # Simulate legacy >=70% fact stored as 'extracted' and verify idempotent reclassification
+    with engine_for().begin() as db:
+        db.execute(text("UPDATE candidate_knowledge_facts SET review_status='extracted' WHERE fact_key='skill:at75'"))
+        first_count = reclassify_facts_for_threshold(db, "local-development")
+        second_count = reclassify_facts_for_threshold(db, "local-development")
+    assert first_count == 1
+    assert second_count == 0
+    after = {f["fact_key"]: f for f in client.get("/api/candidate-knowledge").json()["facts"]}
+    assert after["skill:at75"]["review_status"] == "verified"
+    assert after["skill:below"]["review_status"] == "extracted"
