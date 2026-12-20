@@ -373,7 +373,8 @@ def _all_jobs(db, filters: list[str], params: dict, limit: int = 100) -> list[di
 
 
 @private.get("/summary")
-def summary() -> dict:
+def summary(owner_id: str = Depends(require_access)) -> dict:
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     with session() as db:
         counts = db.execute(text("SELECT COUNT(*) AS discovered,SUM(CASE WHEN status='open' AND dismissed=FALSE THEN 1 ELSE 0 END) AS open_jobs FROM jobs")).mappings().one()
         pending = db.execute(text("SELECT COUNT(*) FROM pending_tasks WHERE status='pending'")).scalar_one()
@@ -382,13 +383,32 @@ def summary() -> dict:
           FROM application_events e JOIN applications a ON a.id=e.application_id JOIN jobs j ON j.id=a.job_id JOIN companies c ON c.id=j.company_id ORDER BY e.created_at DESC,e.id DESC LIMIT 8""")).mappings().all()
         sources = db.execute(text("SELECT COUNT(*) FROM ats_boards WHERE active=TRUE")).scalar_one()
         workflows = db.execute(text("SELECT status,COUNT(*) AS count FROM application_workflows GROUP BY status")).mappings().all()
+        active_doc = db.execute(text("""SELECT d.file_size,d.checksum,CASE WHEN d.content IS NOT NULL THEN length(d.content) ELSE 0 END AS content_bytes,p.status
+          FROM candidate_documents d LEFT JOIN candidate_document_processing p ON p.document_id=d.id
+          WHERE d.owner_id=:owner AND d.category='resume' AND d.is_current=TRUE ORDER BY d.is_primary DESC,d.id DESC LIMIT 1"""), {"owner": owner_id}).mappings().first()
+        fact_total = db.execute(text("SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner"), {"owner": owner_id}).scalar_one()
+        dev_rows = db.execute(text("SELECT revoked,last_seen_at FROM local_devices WHERE owner_id=:owner"), {"owner": owner_id}).mappings().all()
     app_counts = {row["status"]: row["count"] for row in apps}
     workflow_counts = {row["status"]: row["count"] for row in workflows}
+    resume_stored = bool(active_doc and (active_doc["content_bytes"] or 0) > 0)
+    resume_integrity = bool(resume_stored and active_doc["checksum"] and active_doc["content_bytes"] == active_doc["file_size"])
+    knowledge_processed = bool(fact_total > 0 or (active_doc and active_doc["status"] in ("processed", "processed_low_quality")))
+    active_devs = [d for d in dev_rows if not d["revoked"]]
+    agent_paired = len(active_devs) > 0
+    agent_online = any(d["last_seen_at"] and str(d["last_seen_at"]) >= cutoff for d in active_devs)
     return {"discovered_jobs": counts["discovered"] or 0, "open_jobs": counts["open_jobs"] or 0,
         "eligible_jobs": 0, "matched_jobs": 0, "applications_prepared": app_counts.get("prepared", 0),
         "applications_submitted": app_counts.get("submitted", 0) + workflow_counts.get("employer_acknowledged", 0),
         "interviews": workflow_counts.get("interview", 0), "offers": workflow_counts.get("offer", 0), "rejections": workflow_counts.get("rejected", 0),
         "pending_tasks": pending, "configured_sources": sources, "data_label": "Persisted workspace records",
+        "readiness": {
+            "resume_stored": resume_stored,
+            "resume_integrity_verified": resume_integrity,
+            "knowledge_processed": knowledge_processed,
+            "local_agent_paired": agent_paired,
+            "local_agent_online": agent_online,
+            "ready_for_application": resume_integrity and knowledge_processed and agent_paired and agent_online,
+        },
         "workflow_counts": workflow_counts, "funnel": [dict(row) for row in apps], "recent_activity": [dict(row) for row in activity]}
 
 
@@ -1435,9 +1455,15 @@ def rotate_local_device_token(device_id: int, owner_id: str = Depends(require_ac
 
 @private.get("/local-agent/devices")
 def list_local_devices(owner_id: str = Depends(require_access)) -> dict:
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     with session() as db:
         rows = db.execute(text("SELECT id,device_name,scopes,revoked,created_at,last_seen_at FROM local_devices WHERE owner_id=:owner ORDER BY id DESC"), {"owner": owner_id}).mappings().all()
-    return {"items": [dict(r) for r in rows], "count": len(rows)}
+    items = []
+    for r in rows:
+        item = dict(r)
+        item["online"] = bool(not item["revoked"] and item["last_seen_at"] and str(item["last_seen_at"]) >= cutoff)
+        items.append(item)
+    return {"items": items, "count": len(items)}
 
 
 @private.post("/local-agent/devices/{device_id}/revoke")

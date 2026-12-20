@@ -184,6 +184,8 @@ def _overview(db, owner_id: str):
         (SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified' AND extraction_method!='candidate_correction') AS auto_accepted,
         (SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='extracted') AS pending_confirmation,
         (SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified' AND extraction_method='candidate_correction') AS manual_confirmed,
+        (SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='rejected') AS rejected_count,
+        (SELECT COUNT(*) FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status NOT IN ('verified','extracted','conflicting','rejected')) AS unclassified_count,
         (SELECT COUNT(*) FROM candidate_fact_conflicts WHERE owner_id=:owner AND status='unresolved') AS conflicts"""), {"owner": owner_id}).mappings().one()
     verified = db.execute(text("SELECT DISTINCT category FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).scalars().all()
     active_doc = db.execute(text("""SELECT d.id,d.original_filename,d.content_type,d.file_size,d.version,d.uploaded_at,d.checksum,
@@ -208,9 +210,11 @@ def _overview(db, owner_id: str):
         "auto_accepted_count": counts["auto_accepted"],
         "pending_confirmation_count": counts["pending_confirmation"],
         "manual_confirmed_count": counts["manual_confirmed"],
+        "rejected_count": counts["rejected_count"],
+        "unclassified_count": counts["unclassified_count"],
         "unresolved_conflicts": counts["conflicts"],
         "profile_completeness": round(100 * len(set(verified) & set(CORE_CATEGORIES)) / len(CORE_CATEGORIES)),
-        "profile_completeness_basis": "accepted and confirmed information across core profile categories",
+        "profile_completeness_basis": "of core profile categories covered by resume-supported or confirmed facts (not independently employer-verified)",
         "active_resume": {
             "id": active_doc["id"],
             "original_filename": active_doc["original_filename"],

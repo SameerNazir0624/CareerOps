@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { Activity, Bookmark, BriefcaseBusiness, Building2, Check, ChevronDown, CircleHelp, Clock3, Command, FileCheck2, KeyRound, LayoutDashboard, ListTodo, MessageCircle, Search, Settings, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
+import { Activity, Bookmark, BriefcaseBusiness, Building2, Check, ChevronDown, CircleHelp, Clock3, Command, FileCheck2, KeyRound, Laptop, LayoutDashboard, ListTodo, MessageCircle, Search, Settings, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
 import { api, AuthRequiredError } from './api';
 import ApplicationDrawer from './ApplicationDrawer';
 import ApplicationWorkflows from './ApplicationWorkflows';
@@ -8,21 +8,45 @@ import AIAssistant from './AIAssistant';
 import EmployerCoverage from './EmployerCoverage';
 import EmployerCredentials from './EmployerCredentials';
 import JobDiscovery from './JobDiscovery';
+import LocalAgentSettings from './LocalAgentSettings';
 import ProfileSettings from './ProfileSettings';
 import CandidateKnowledge from './CandidateKnowledge';
 import type { Application, Job, Summary, Task } from './types';
 
-type Page = 'Overview' | 'Job discovery' | 'Employer coverage' | 'Applications' | 'Tasks & approvals' | 'AI assistant' | 'My career profile' | 'Credentials & sessions' | 'Settings';
-const nav: { label: Page; icon: typeof LayoutDashboard }[] = [
-  { label: 'Overview', icon: LayoutDashboard }, { label: 'Job discovery', icon: BriefcaseBusiness },
-  { label: 'Employer coverage', icon: Building2 }, { label: 'Applications', icon: FileCheck2 }, { label: 'Tasks & approvals', icon: ListTodo }, { label: 'AI assistant', icon: MessageCircle }, { label: 'My career profile', icon: UserRound }, { label: 'Credentials & sessions', icon: KeyRound }, { label: 'Settings', icon: Settings },
+type Page = 'Overview' | 'Job discovery' | 'Employer coverage' | 'Applications' | 'Tasks & approvals' | 'AI assistant' | 'My career profile' | 'Credentials & sessions' | 'Settings' | 'Local Agent';
+const nav: { label: Page; icon: typeof LayoutDashboard; path: string; nested?: boolean }[] = [
+  { label: 'Overview', icon: LayoutDashboard, path: '/' },
+  { label: 'Job discovery', icon: BriefcaseBusiness, path: '/discovery' },
+  { label: 'Employer coverage', icon: Building2, path: '/coverage' },
+  { label: 'Applications', icon: FileCheck2, path: '/applications' },
+  { label: 'Tasks & approvals', icon: ListTodo, path: '/tasks' },
+  { label: 'AI assistant', icon: MessageCircle, path: '/assistant' },
+  { label: 'My career profile', icon: UserRound, path: '/profile' },
+  { label: 'Credentials & sessions', icon: KeyRound, path: '/credentials' },
+  { label: 'Local Agent', icon: Laptop, path: '/settings/local-agent' },
+  { label: 'Settings', icon: Settings, path: '/settings' },
 ];
+const pageFromPath = (pathname: string): Page => {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  return nav.find(item => item.path === clean)?.label ?? 'Overview';
+};
+const pathForPage = (p: Page): string => nav.find(item => item.label === p)?.path ?? '/';
 const fmt = (d?: string | null) => d ? new Date(d).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : 'Not submitted';
 const titleCase = (s: string) => s.replaceAll('_', ' ').replace(/\b\w/g, c => c.toUpperCase());
 const apiDocs = new URL('../docs', import.meta.env.VITE_API_BASE ?? 'http://localhost:8000/api').toString();
 
 export default function App() {
-  const [page, setPage] = useState<Page>('Overview');
+  const [page, setPageState] = useState<Page>(() => pageFromPath(window.location.pathname));
+  const setPage = useCallback((next: Page) => {
+    setPageState(next);
+    const target = pathForPage(next);
+    if (window.location.pathname !== target) window.history.pushState({}, '', target);
+  }, []);
+  useEffect(() => {
+    const onPop = () => setPageState(pageFromPath(window.location.pathname));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
   const [summary, setSummary] = useState<Summary | null>(null);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [applications, setApplications] = useState<Application[]>([]);
@@ -74,7 +98,10 @@ export default function App() {
     <aside className="sidebar">
       <div className="brand"><div className="brand-mark"><Command size={18}/></div><span>careerops</span><span className="beta">BETA</span></div>
       <div className="workspace-label">WORKSPACE</div><button className="workspace"><div className="workspace-avatar">C</div><span><b>Career workspace</b><small>Personal workspace</small></span><ChevronDown size={15}/></button>
-      <div className="nav-label">WORKSPACE</div><nav>{nav.map(({label,icon:Icon}) => <button key={label} className={`nav-item ${page === label ? 'active' : ''}`} onClick={() => setPage(label)}><Icon size={17}/><span>{label}</span>{label === 'Tasks & approvals' && pending.length > 0 && <em>{pending.length}</em>}</button>)}</nav>
+      <div className="nav-label">WORKSPACE</div><nav>{nav.map(({label,icon:Icon,nested}) => {
+        const agentBadge = label === 'Local Agent' && summary?.readiness ? (summary.readiness.local_agent_online ? 'Connected' : summary.readiness.local_agent_paired ? 'Offline' : 'Not paired') : null;
+        return <button key={label} className={`nav-item ${nested ? 'nested' : ''} ${page === label ? 'active' : ''}`} onClick={() => setPage(label)}><Icon size={17}/><span>{label}</span>{label === 'Tasks & approvals' && pending.length > 0 && <em>{pending.length}</em>}{agentBadge && <em className={`nav-agent-status ${agentBadge === 'Connected' ? 'online' : ''}`}>{agentBadge}</em>}</button>;
+      })}</nav>
       <div className="sidebar-bottom"><div className="privacy-card"><div className="privacy-icon"><ShieldCheck size={16}/></div><b>Your data stays yours</b><p>AI runs only when you ask.</p><button onClick={() => setPage('Settings')}>Privacy settings <span>→</span></button></div><a className="help-link" href={apiDocs}><CircleHelp size={16}/> Help & API documentation</a><div className="profile-row"><div className="profile-avatar">JD</div><div><b>Job seeker</b><small>Candidate profile</small></div></div></div>
     </aside>
     <main className="main-area">
@@ -92,6 +119,7 @@ export default function App() {
           {page === 'My career profile' && <CandidateKnowledge />}
           {page === 'Credentials & sessions' && <EmployerCredentials setError={setError} />}
           {page === 'Settings' && <ProfileSettings setError={setError}/>}
+          {page === 'Local Agent' && <LocalAgentSettings />}
         </>}
         <footer><span>CareerOps <b>·</b> Precision in every application</span><span><i/> Local workspace <b>·</b> v0.1.0</span></footer>
       </div>
@@ -100,7 +128,7 @@ export default function App() {
   </div>;
 }
 
-const descriptions: Record<Page, string> = { Overview: '', 'Job discovery': 'Explore and evaluate roles for your next move.', 'Employer coverage': 'See verified career sources, integration coverage, and access limitations.', Applications: 'Track every opportunity from preparation to outcome.', 'Tasks & approvals': 'Resolve open questions and continue your workflows.', 'AI assistant': 'Ask questions grounded in your saved CareerOps records.', 'My career profile': 'Review source-backed career facts and manage your current goals.', 'Credentials & sessions': 'Manage locally encrypted employer credentials and reusable browser sessions.', Settings: 'Manage your local profile, integrations, and data.' };
+const descriptions: Record<Page, string> = { Overview: '', 'Job discovery': 'Explore and evaluate roles for your next move.', 'Employer coverage': 'See verified career sources, integration coverage, and access limitations.', Applications: 'Track every opportunity from preparation to outcome.', 'Tasks & approvals': 'Resolve open questions and continue your workflows.', 'AI assistant': 'Ask questions grounded in your saved CareerOps records.', 'My career profile': 'Review source-backed career facts and manage your current goals.', 'Credentials & sessions': 'Manage locally encrypted employer credentials and reusable browser sessions.', Settings: 'Manage your local profile, integrations, and data.', 'Local Agent': 'Pair and manage your Windows Local Agent for DPAPI credentials and visible Chrome automation.' };
 
 function LoginScreen({password,setPassword,onSubmit,busy,error}:{password:string;setPassword:(value:string)=>void;onSubmit:(event:FormEvent)=>void;busy:boolean;error:string}) {
   return <main className="login-screen"><form className="login-card" onSubmit={onSubmit}><div className="brand-mark login-mark"><Command size={18}/></div><span className="eyebrow">PRIVATE CAREER WORKSPACE</span><h1>Sign in to CareerOps</h1><p>Your candidate profile and application history are protected.</p><label>Workspace access password<input type="password" autoComplete="current-password" value={password} onChange={e=>setPassword(e.target.value)} required maxLength={512}/></label>{error&&<div className="alert"><CircleHelp size={16}/><span>{error}</span></div>}<button className="primary-button" disabled={busy}>{busy?'Signing in…':'Sign in'}</button><small>No public default account is configured.</small></form></main>;
@@ -113,9 +141,21 @@ function Overview({summary:s,jobs,tasks,openPage,onJob,onApp}:{summary:Summary;j
     {label:'Applications',value:s.applications_prepared+s.applications_submitted,detail:`${s.applications_prepared} prepared · ${s.applications_submitted} submitted`,icon:FileCheck2,tone:'green'},
     {label:'Pending tasks',value:s.pending_tasks,detail:'Need your attention',icon:Clock3,tone:'amber'},
   ];
+  const r = s.readiness;
+  const readinessSteps: { label: string; ok: boolean; target: Page; action: string }[] = [
+    { label: 'Resume stored and integrity verified', ok: Boolean(r?.resume_stored && r?.resume_integrity_verified), target: 'My career profile', action: 'Open Resume Manager' },
+    { label: 'Candidate knowledge processed', ok: Boolean(r?.knowledge_processed), target: 'My career profile', action: 'Review facts' },
+    { label: 'Local Agent paired', ok: Boolean(r?.local_agent_paired), target: 'Local Agent', action: 'Pair computer' },
+    { label: 'Local Agent online', ok: Boolean(r?.local_agent_online), target: 'Local Agent', action: 'Check agent' },
+    { label: 'Ready to start an application', ok: Boolean(r?.ready_for_application), target: 'Applications', action: 'Open applications' },
+  ];
   return <>
     <div className="callout"><div className="callout-icon"><ShieldCheck size={18}/></div><div><b>Evidence first. Always.</b><p>Your profile facts stay in your control. Applications pause whenever information needs your confirmation.</p></div><button onClick={()=>openPage('Settings')}>How it works <span>→</span></button></div>
     <section className="metric-grid">{metrics.map(({label,value,detail,icon:Icon,tone})=><article className="metric-card" key={label}><div className={`metric-icon ${tone}`}><Icon size={17}/></div><div className="metric-label">{label}<CircleHelp size={13}/></div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div></article>)}</section>
+    <section className="panel readiness-panel" aria-label="System readiness">
+      <div className="panel-head"><div><h3>System readiness</h3><p>Each prerequisite is verified independently before starting an application.</p></div><span className={`settings-status ${r?.ready_for_application ? '' : 'off'}`}>{r?.ready_for_application ? 'READY' : 'SETUP INCOMPLETE'}</span></div>
+      <div className="readiness-list">{readinessSteps.map(step => <div key={step.label} className="readiness-item"><span className={`readiness-dot ${step.ok ? 'ok' : 'pending'}`}>{step.ok ? <Check size={12}/> : <Clock3 size={12}/>}</span><b>{step.label}</b><span className={`settings-status ${step.ok ? '' : 'off'}`}>{step.ok ? 'VERIFIED' : 'PENDING'}</span><button type="button" className="text-button" onClick={() => openPage(step.target)}>{step.action} <span>→</span></button></div>)}</div>
+    </section>
     <div className="section-title-row"><div><h2>Search overview</h2><p>Your activity and pipeline at a glance</p></div><span className="muted-tag">All time</span></div>
     <div className="overview-grid"><section className="panel funnel-panel"><div className="panel-head"><div><h3>Application funnel</h3><p>Progress across your opportunities</p></div><button className="text-button" onClick={()=>openPage('Applications')}>View applications <span>→</span></button></div><div className="funnel-summary"><div><b>{s.applications_prepared+s.applications_submitted}</b><span>Total tracked</span></div><div className="funnel-stat"><span className="dot applied"/>Applied <b>{s.applications_submitted}</b></div><div className="funnel-stat"><span className="dot interview"/>Interview <b>{s.interviews}</b></div><div className="funnel-stat"><span className="dot offer"/>Offer <b>{s.offers}</b></div></div><Funnel data={s.funnel}/><div className="funnel-legend"><span><i className="dot prepared"/> Prepared</span><span><i className="dot applied"/> Submitted</span><span><i className="dot interview"/> Interview</span><span><i className="dot offer"/> Offer</span><span><i className="dot rejected"/> Rejected</span></div></section>
       <section className="panel activity-panel"><div className="panel-head"><div><h3>Recent activity</h3><p>A timeline of your progress</p></div></div>{s.recent_activity.length ? <div className="activity-list">{s.recent_activity.slice(0,4).map((event,i)=><button className="activity-item" key={event.id} onClick={()=>onApp(event.application_id)}><div className={`activity-icon a${i}`}><Activity size={15}/></div><div><b>{event.detail}</b><small>{event.company} · {event.job_title}</small></div><time>{fmt(event.created_at)}</time></button>)}</div> : <p className="subtle-empty">No activity yet.</p>}</section></div>

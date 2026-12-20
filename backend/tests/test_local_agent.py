@@ -206,3 +206,39 @@ def test_local_agent_requires_https_for_cloud_communication():
     assert validate_cloud_base_url("http://127.0.0.1:8000/api") == "http://127.0.0.1:8000"
     with pytest.raises(ValueError, match="HTTPS"):
         validate_cloud_base_url("http://careerops-api-3zxy.onrender.com/api")
+
+
+
+def test_local_devices_online_and_summary_readiness(agent_env):
+    client, _, _ = agent_env
+    tok = client.post("/api/auth/login", json={"password": "agent-test-pass"}).json()["access_token"]
+    h = {"Authorization": f"Bearer {tok}"}
+    pair = client.post("/api/local-agent/pair", headers=h, json={"device_name": "Readiness PC"})
+    assert pair.status_code == 200
+    ex = client.post("/api/local-agent/exchange", json={"pairing_code": pair.json()["pairing_code"]})
+    assert ex.status_code == 200
+    dev_id = ex.json()["device_id"]
+    dev_token = ex.json()["device_token"]
+
+    # Before polling, device is paired but offline
+    devs = client.get("/api/local-agent/devices", headers=h).json()["items"]
+    target = next(d for d in devs if d["id"] == dev_id)
+    assert target["online"] is False
+    sum_before = client.get("/api/summary", headers=h).json()["readiness"]
+    assert sum_before["local_agent_paired"] is True
+    assert sum_before["local_agent_online"] is False
+    assert sum_before["ready_for_application"] is False
+
+    # Poll /tasks/next -> updates last_seen_at -> device becomes online
+    assert client.get("/api/local-agent/tasks/next", headers={"Authorization": f"Bearer {dev_token}"}).status_code == 200
+    devs_after = client.get("/api/local-agent/devices", headers=h).json()["items"]
+    target_after = next(d for d in devs_after if d["id"] == dev_id)
+    assert target_after["online"] is True
+    sum_after = client.get("/api/summary", headers=h).json()["readiness"]
+    assert sum_after["local_agent_online"] is True
+
+    # Revoke -> paired and online become False
+    assert client.post(f"/api/local-agent/devices/{dev_id}/revoke", headers=h).status_code == 200
+    sum_revoked = client.get("/api/summary", headers=h).json()["readiness"]
+    assert sum_revoked["local_agent_paired"] is False
+    assert sum_revoked["local_agent_online"] is False

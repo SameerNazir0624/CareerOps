@@ -2,6 +2,14 @@ export type Summary = {
   discovered_jobs: number; open_jobs: number; eligible_jobs: number; matched_jobs: number;
   applications_prepared: number; applications_submitted: number; interviews: number; offers: number;
   rejections: number; pending_tasks: number; configured_sources: number; data_label: string;
+  readiness?: {
+    resume_stored: boolean;
+    resume_integrity_verified: boolean;
+    knowledge_processed: boolean;
+    local_agent_paired: boolean;
+    local_agent_online: boolean;
+    ready_for_application: boolean;
+  };
   funnel: { status: string; count: number }[];
   workflow_counts?: Record<string, number>;
   recent_activity: { id: number; event_type: string; detail: string; created_at: string; application_id: number; job_title: string; company: string }[];
@@ -18,7 +26,9 @@ export type KnowledgeDocument = { id:number; version_group:string; version:numbe
 export type KnowledgeFact = { id:number; category:string; fact_key:string; value:unknown; source_document_id:number|null; source_filename:string|null; evidence_text:string; extraction_method:string; confidence:number; review_status:'extracted'|'verified'|'rejected'|'conflicting'; acceptance_tier?:'auto_accepted'|'populated_needs_review'|'pending_review'|'conflict'|'rejected'; created_at:string; updated_at:string };
 export type ExtractionSummary = { extracted_count:number; auto_accepted_count:number; needs_review_count:number; pending_count:number; conflict_count:number; updated_profile_fields:string[]; acceptance_threshold:number; timings_ms?:Record<string,number> };
 export type KnowledgeConflict = { id:number; fact_key:string; category:string; status:'unresolved'|'resolved'; resolution_note:string; created_at:string; resolved_at:string|null; facts:KnowledgeFact[] };
-export type KnowledgeBaseData = { overview:{document_count:number;fact_count:number;verified_fact_count:number;auto_accepted_count?:number;pending_confirmation_count?:number;manual_confirmed_count?:number;unresolved_conflicts:number;profile_completeness:number;profile_completeness_basis:string;active_resume?:{id:number;original_filename:string;content_type:string;file_size:number;version:number;uploaded_at:string;checksum:string;checksum_verified:boolean;agent_retrievable:boolean;facts_processed:boolean;storage_provider:string}|null;resume_storage_status?:'available'|'missing'|'retrieval_failed';last_retrieval_at?:string|null;last_processing_at?:string|null;most_recent_document:{original_filename:string;status:string|null}|null}; documents:KnowledgeDocument[]; facts:KnowledgeFact[]; conflicts:KnowledgeConflict[]; preferences:CareerPreferences };
+export type KnowledgeBaseData = { overview:{document_count:number;fact_count:number;verified_fact_count:number;auto_accepted_count?:number;pending_confirmation_count?:number;manual_confirmed_count?:number;rejected_count?:number;unclassified_count?:number;unresolved_conflicts:number;profile_completeness:number;profile_completeness_basis:string;active_resume?:{id:number;original_filename:string;content_type:string;file_size:number;version:number;uploaded_at:string;checksum:string;checksum_verified:boolean;agent_retrievable:boolean;facts_processed:boolean;storage_provider:string}|null;resume_storage_status?:'available'|'missing'|'retrieval_failed';last_retrieval_at?:string|null;last_processing_at?:string|null;most_recent_document:{original_filename:string;status:string|null}|null}; documents:KnowledgeDocument[]; facts:KnowledgeFact[]; conflicts:KnowledgeConflict[]; preferences:CareerPreferences };
+export type LocalDevice = { id: number; device_name: string; scopes: string; revoked: boolean; created_at: string; last_seen_at: string | null; online?: boolean };
+export type LocalPairingCode = { pairing_code: string; device_name: string; scopes: string[]; expires_at: string };
 export type Employer = { id:number; name:string; career_url:string; provider:string|null; board_id:string|null; source_provenance:string; source_url:string; verified_at:string; integration_status:string; last_successful_sync_at:string|null; last_sync_error:string|null; enabled:boolean; registry_group:'target'|'integration_example'; source_type:string; jobs_discovered:number };
 export type SearchPreferences = { target_roles:string[]; locations:string[]; updated_at:string };
 export type PortalPrefill = { portal_status: string; provider: string; portal_url: string; reason?: string | null; mapped_fields: { name: string; label: string; type: string; required: boolean; value: unknown; source: string | null; status: string }[]; missing_required_fields: string[]; missing_optional_fields: string[]; resume_attachment: { document_id: number; filename: string; file_size: number } | null; candidate_approved?: boolean; submission_policy: string };

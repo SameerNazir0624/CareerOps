@@ -366,3 +366,22 @@ def test_confidence_threshold_boundaries_and_idempotent_reclassification(client)
     after = {f["fact_key"]: f for f in client.get("/api/candidate-knowledge").json()["facts"]}
     assert after["skill:at75"]["review_status"] == "verified"
     assert after["skill:below"]["review_status"] == "extracted"
+
+
+
+def test_overview_reconciles_rejected_and_unclassified_fact_counts(client):
+    from sqlalchemy import text
+    from careerops.db import engine_for
+
+    doc = upload(client, pdf_with_text("Reconcile Test\nPython SQL"), primary=True).json()["document"]
+    now = "2026-12-20T00:00:00+00:00"
+    with engine_for().begin() as db:
+        db.execute(text("""INSERT INTO candidate_knowledge_facts(owner_id,category,fact_key,value_json,source_document_id,evidence_text,extraction_method,confidence,review_status,created_at,updated_at)
+            VALUES('local-development','skill','skill:rejected','{"name":"Old"}',:doc,'Old','deterministic_pdf',0.85,'rejected',:now,:now)"""), {"doc": doc["id"], "now": now})
+    ov = client.get("/api/candidate-knowledge").json()["overview"]
+    assert ov["rejected_count"] >= 1
+    assert ov["unclassified_count"] == 0
+    assert ov["fact_count"] == (
+        ov["auto_accepted_count"] + ov["manual_confirmed_count"] + ov["pending_confirmation_count"] + ov["unresolved_conflicts"] + ov["rejected_count"] + ov["unclassified_count"]
+    )
+    assert "accepted and confirmed" not in ov["profile_completeness_basis"].lower()

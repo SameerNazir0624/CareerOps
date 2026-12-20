@@ -1,4 +1,4 @@
-import type { Application, ApplicationWorkflow, CandidateProfile, CareerPreferences, Employer, EmployerCredential, ExtractionSummary, Job, KnowledgeBaseData, KnowledgeFact, SearchPreferences, Summary, Task, Source } from './types';
+import type { Application, ApplicationWorkflow, CandidateProfile, CareerPreferences, Employer, EmployerCredential, ExtractionSummary, Job, KnowledgeBaseData, KnowledgeFact, LocalDevice, LocalPairingCode, SearchPreferences, Summary, Task, Source } from './types';
 
 const base = (import.meta.env.VITE_API_BASE as string | undefined) ?? 'http://localhost:8000/api';
 const tokenKey = 'careerops-session';
@@ -125,6 +125,10 @@ export const api = {
   saveCredential: (value: { employer: string; domain: string; username: string; password: string; enabled?: boolean }) => request<{ item: EmployerCredential }>('/credentials', { method: 'POST', body: JSON.stringify(value) }),
   updateCredential: (id: string, value: { enabled?: boolean; username?: string; password?: string }) => request<{ item: EmployerCredential }>(`/credentials/${id}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteCredential: (id: string) => request<{ deleted: boolean }>(`/credentials/${id}`, { method: 'DELETE' }),
+  localDevices: () => request<{ items: LocalDevice[]; count: number }>('/local-agent/devices'),
+  pairLocalDevice: (device_name: string) => request<LocalPairingCode>('/local-agent/pair', { method: 'POST', body: JSON.stringify({ device_name }) }),
+  rotateLocalDevice: (id: number) => request<{ device_id: number; device_token: string }>(`/local-agent/devices/${id}/rotate`, { method: 'POST' }),
+  revokeLocalDevice: (id: number) => request<{ revoked: boolean; device_id: number }>(`/local-agent/devices/${id}/revoke`, { method: 'POST' }),
 };
 
 export type AIConversation = {id:number;title:string;created_at:string;updated_at:string;last_message?:string|null};
