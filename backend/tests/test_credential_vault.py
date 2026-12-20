@@ -154,3 +154,67 @@ def test_credential_domain_allowlist_and_dpapi_device_token_persistence(monkeypa
     assert "secret-device-token-xyz" not in raw
     assert "dpapi:" in raw
     assert load_device_token("https://careerops-api-3zxy.onrender.com") == (1, "secret-device-token-xyz")
+
+
+
+class _TwoStepLoginHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        return
+
+    def do_GET(self):
+        cookie = self.headers.get("Cookie", "")
+        if self.path == "/apply":
+            if "twostep=ok" in cookie:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.end_headers()
+                self.wfile.write(b"<html><body><form><label for='fn'>First Name *</label><input id='fn' name='first_name' required /></form></body></html>")
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body><h2>Log in or create account</h2><form method='POST' action='/step1'><input id='login-email' name='email' type='email'/><button type='submit'>Continue</button></form></body></html>")
+            return
+        self.send_response(404)
+        self.end_headers()
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        if self.path == "/step1":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(b"<html><body><h2>Enter password</h2><form method='POST' action='/step2'><input name='pw' type='password'/><button type='submit'>Sign in</button></form></body></html>")
+            return
+        self.send_response(302)
+        self.send_header("Set-Cookie", "twostep=ok; Path=/; Max-Age=3600")
+        self.send_header("Location", "/apply")
+        self.end_headers()
+
+
+def test_two_step_email_then_password_login_flow(monkeypatch, tmp_path):
+    from careerops.browser_sessions import close_browser_session, start_browser_session
+
+    monkeypatch.setenv("CAREEROPS_VAULT_PATH", str(tmp_path / "vault.json"))
+    monkeypatch.setenv("CAREEROPS_BROWSER_PROFILES_DIR", str(tmp_path / "profiles"))
+    monkeypatch.setenv("CAREEROPS_BROWSER_HEADLESS", "true")
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TwoStepLoginHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        upsert_credential("owner2", employer="Amazon", domain="127.0.0.1", username="cand@example.com", password="TwoStepPassword!99", enabled=True)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/apply"
+        res = start_browser_session("owner2", 902, url, {
+            "profile": {"display_name": "Sameer Nazir"},
+            "facts": {},
+            "knowledge_facts": [],
+            "reviewed_answers": {},
+            "resume_doc": None,
+        }, headless=True)
+        assert res["status"] == "filled_ready_for_review", res
+        assert "TwoStepPassword" not in str(res)
+        close_browser_session("owner2", 902)
+    finally:
+        srv.shutdown()

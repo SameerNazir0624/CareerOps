@@ -43,6 +43,9 @@ class Board:
             return f"https://remotive.com/api/remote-jobs?category={self.board_id}&limit=50"
         if self.provider == "arbeitnow":
             return "https://www.arbeitnow.com/api/job-board-api"
+        if self.provider == "amazon_jobs":
+            from urllib.parse import quote_plus
+            return f"https://www.amazon.jobs/en/search.json?base_query={quote_plus('Data Engineer')}&loc_query={quote_plus('India')}&result_limit=50"
         raise ValueError(f"Unsupported ATS provider: {self.provider}")
 
 
@@ -226,6 +229,21 @@ def normalize_jobs(board: Board, raw_jobs: list[dict]) -> tuple[list[JobRecord],
             posting_url = _url(item.get("url"), board.careers_url)
             employment_type = _string(item.get("job_type"), "Unknown")
             posted_at = _string(item.get("publication_date"))
+        elif board.provider == "amazon_jobs":
+            external_id = _identifier(item.get("id_icims") or item.get("id"))
+            department = _string(item.get("job_category"))
+            location = _string(item.get("normalized_location") or item.get("location"))
+            desc_parts = [
+                strip_html(_string(item.get("description"))),
+                strip_html(_string(item.get("basic_qualifications"))),
+                strip_html(_string(item.get("preferred_qualifications"))),
+            ]
+            description = "\n\n".join(part for part in desc_parts if part)
+            description_html = _string(item.get("description"))
+            job_path = _string(item.get("job_path"))
+            posting_url = _url(f"https://www.amazon.jobs{job_path}" if job_path.startswith("/") else job_path, board.careers_url)
+            employment_type = _string(item.get("job_schedule_type"), "Full time")
+            posted_at = _string(item.get("posted_date"))
         elif board.provider == "arbeitnow":
             external_id = _identifier(item.get("slug"))
             employer_name = _string(item.get("company_name"))

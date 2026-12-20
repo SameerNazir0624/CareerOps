@@ -40,7 +40,7 @@ from .credential_vault import delete_credential, list_credentials, update_creden
 from .portal_forms import inspect_portal_form, map_candidate_to_portal_fields
 from .referral_drafts import build_referral_draft
 from .integrations.ats import configured_boards
-from .integrations.discovery import refresh_configured_boards, refresh_summary, register_boards, register_employers, seed_development_fixtures
+from .integrations.discovery import get_discovery_schedule, is_excluded_employer, record_discovery_run, refresh_configured_boards, refresh_summary, register_boards, register_employers, run_scheduled_discovery_if_due, seed_development_fixtures
 from .knowledge_base import max_pdf_bytes
 from .knowledge_routes import reclassify_facts_for_threshold, router as knowledge_router
 from .openrouter import MAX_INPUT_CHARS, MAX_OUTPUT_TOKENS, MAX_REQUESTS_PER_DAY, MAX_TOKENS_PER_DAY, MODEL, ProviderError, interpret_job, send_free_chat
@@ -613,7 +613,18 @@ async def refresh() -> dict:
         raise HTTPException(429, "Discovery was refreshed recently. Try again in 30 seconds.")
     last_refresh_at = now
     results = await refresh_configured_boards()
-    return {**refresh_summary(results), "items": results, "count": len(results), "finished_at": utc_now()}
+    sched = record_discovery_run(results)
+    return {**refresh_summary(results), "schedule": sched, "items": results, "count": len(results), "finished_at": utc_now()}
+
+
+@private.get("/discovery/schedule")
+def discovery_schedule() -> dict:
+    return get_discovery_schedule()
+
+
+@private.post("/discovery/run-due")
+async def discovery_run_due() -> dict:
+    return await run_scheduled_discovery_if_due()
 
 
 @private.get("/jobs")
@@ -987,6 +998,8 @@ def resume_application_workflow(workflow_id: int, owner_id: str = Depends(requir
         workflow = db.execute(text("SELECT * FROM application_workflows WHERE id=:id"), {"id": workflow_id}).mappings().first()
         if not workflow: raise HTTPException(404, "Application workflow not found")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         status, draft, missing, reasons = _make_draft(job, facts, _career_preferences(db, owner_id))
         old_status = workflow["status"]
@@ -1017,6 +1030,8 @@ def prepare_application_materials(workflow_id: int, body: ApplicationMaterialsIn
         if not workflow:
             raise HTTPException(404, "Application workflow not found")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = _candidate_facts(db, owner_id)
         evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
         if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
@@ -1042,6 +1057,8 @@ def prepare_referral_draft(workflow_id: int, body: ReferralDraftInput, owner_id:
         if not workflow:
             raise HTTPException(404, "Application workflow not found")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = _candidate_facts(db, owner_id)
         evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
         if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
@@ -1071,6 +1088,8 @@ async def inspect_and_prefill_portal(workflow_id: int, owner_id: str = Depends(r
         if not workflow:
             raise HTTPException(404, "Application workflow not found")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()
         facts = fact_map(_candidate_facts(db, owner_id))
         kb_rows = db.execute(text("SELECT category,fact_key,value_json,review_status FROM candidate_knowledge_facts WHERE owner_id=:owner AND review_status='verified'"), {"owner": owner_id}).mappings().all()
@@ -1120,6 +1139,8 @@ async def run_browser_apply(workflow_id: int, body: BrowserApplyInput, owner_id:
             raise HTTPException(409, "Previous submission outcome was uncertain; verify portal status before retrying.")
 
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
         if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
@@ -1189,6 +1210,8 @@ async def start_workflow_browser(workflow_id: int, body: BrowserApplyInput, owne
         if prev_exec.get("submission_state") == "uncertain_submission_requires_verification":
             raise HTTPException(409, "Previous submission outcome was uncertain; verify portal status before retrying.")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
         if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
@@ -1636,6 +1659,8 @@ def queue_local_browser_task(workflow_id: int, body: LocalTaskQueueInput, owner_
         if workflow["status"] == "candidate_reported_submitted" or prev.get("submission_state") == "submitted":
             raise HTTPException(409, "Application already submitted.")
         job, _ = _workflow_job(db, workflow["job_id"], workflow["user_job_id"])
+        if is_excluded_employer(job.get("company")):
+            raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         if evaluate_job(job, facts, _career_preferences(db, owner_id))["eligibility"] not in {"eligible", "potentially_eligible"}:
             raise HTTPException(409, "Job is not eligible.")

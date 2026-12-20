@@ -80,6 +80,14 @@
       "website": "https://www.arbeitnow.com",
       "careers_url": "https://www.arbeitnow.com/jobs",
       "identifier_source_url": "https://www.arbeitnow.com/api/job-board-api"
+    },
+    {
+      "provider": "amazon_jobs",
+      "board_id": "india-data-engineer",
+      "company": "Amazon",
+      "website": "https://www.amazon.jobs",
+      "careers_url": "https://www.amazon.jobs/en/",
+      "identifier_source_url": "https://www.amazon.jobs/en/search.json"
     }
   ]
 }

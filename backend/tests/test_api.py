@@ -152,7 +152,9 @@ def test_deterministic_eligibility_uses_verified_years_only(client):
         job_id = db.execute(text("SELECT id FROM jobs WHERE external_id='fixture-northstar-01'")).scalar_one()
         db.execute(text("UPDATE jobs SET experience='3+ years',description='Minimum 3 years of experience with product operations.' WHERE id=:id"), {"id": job_id})
     result = client.get("/api/jobs?q=Northstar").json()["items"][0]["eligibility"]
-    assert result["eligibility"] == "ineligible"
+    assert result["eligibility"] == "potentially_eligible"
+    assert result["experience_gap_years"] == 2.0
+    assert "gap warning" in (result["experience_gap_warning"] or "").lower()
     assert "Explicit minimum: 3 years" in result["reasons"][0]
 
 

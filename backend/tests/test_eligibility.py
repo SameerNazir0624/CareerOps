@@ -15,7 +15,9 @@ def test_experience_range_accepts_one_and_a_half_years_within_one_to_two():
 
 def test_experience_range_marks_one_and_a_half_below_two_to_three_ineligible():
     result = evaluate_job({"description": "2-3 years of experience required."}, {"years_experience": fact(1.5)})
-    assert result["eligibility"] == "ineligible"
+    assert result["eligibility"] == "potentially_eligible"
+    assert result["experience_gap_years"] == 0.5
+    assert "gap warning" in (result["experience_gap_warning"] or "").lower()
 
 
 def test_missing_verified_candidate_experience_is_potentially_eligible():
@@ -106,3 +108,55 @@ def test_domain_qualified_plus_years_experience_is_parsed():
     )
     assert result["eligibility"] == "eligible"
     assert result["required_years"] == 1.0
+
+
+def test_experience_policy_up_to_3_years_allowed_with_explicit_gap():
+    cand = {"years_experience": fact(1.5), "skills": fact(["Python", "SQL"])}
+
+    # 0-1 years -> eligible, no gap
+    r01 = evaluate_job({"description": "0-1 years of data engineering experience."}, cand)
+    assert r01["eligibility"] == "eligible"
+    assert r01["experience_gap_years"] is None
+
+    # 1-2 years -> eligible, no gap
+    r12 = evaluate_job({"description": "1-2 years of experience."}, cand)
+    assert r12["eligibility"] == "eligible"
+    assert r12["experience_gap_years"] is None
+
+    # 2-3 years -> allowed with explicit gap warning (never rounded up!)
+    r23 = evaluate_job({"description": "2-3 years of professional experience in Data Engineering."}, cand)
+    assert r23["eligibility"] == "potentially_eligible"
+    assert r23["required_years"] == 2.0
+    assert r23["required_experience_max"] == 3.0
+    assert r23["experience_gap_years"] == 0.5
+    assert "gap warning" in (r23["experience_gap_warning"] or "").lower()
+
+    # Exactly 3 years -> allowed with explicit gap warning
+    r3 = evaluate_job({"description": "Requires 3 years of experience."}, cand)
+    assert r3["eligibility"] == "potentially_eligible"
+    assert r3["required_years"] == 3.0
+    assert r3["experience_gap_years"] == 1.5
+
+    # 3+ years -> allowed with explicit gap warning
+    r3p = evaluate_job({"description": "3+ years of data engineering experience."}, cand)
+    assert r3p["eligibility"] == "potentially_eligible"
+    assert r3p["required_years"] == 3.0
+    assert r3p["experience_gap_years"] == 1.5
+
+    # 4+ years -> excluded by default
+    r4p = evaluate_job({"description": "4+ years of data engineering experience."}, cand)
+    assert r4p["eligibility"] == "ineligible"
+    assert r4p["required_years"] == 4.0
+    assert r4p["experience_gap_years"] == 2.5
+
+    # Ambiguous experience -> unknown (manual review)
+    ramb = evaluate_job({"description": "2+ years of Python experience. Minimum 5 years of SQL experience."}, cand)
+    assert ramb["eligibility"] == "unknown"
+
+    # Missing experience requirement -> unknown (marked for review, never silently eligible)
+    rmiss = evaluate_job({"description": "Build SQL and Python pipelines."}, cand)
+    assert rmiss["eligibility"] == "unknown"
+
+    # Capgemini remains permanently excluded even for 0-1 years
+    rcap = evaluate_job({"company": "Capgemini", "description": "0-1 years of experience."}, cand)
+    assert rcap["eligibility"] == "ineligible"

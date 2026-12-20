@@ -98,21 +98,62 @@ class _ManagedBrowserSession:
                         "current_url": page.url, "trace": list(trace), "screenshots": list(screenshots)}
 
             if is_login_page(page):
-                # Attempt authorized automated sign-in ONLY if enabled local credentials exist and no CAPTCHA is present
+                # Attempt authorized automated sign-in ONLY if enabled local credentials exist for the exact domain
+                def has_security_challenge() -> bool:
+                    try:
+                        txt = page.locator("body").inner_text(timeout=3000).casefold()
+                    except Exception:
+                        txt = ""
+                    mfa_markers = (
+                        "verification code", "one-time password", "enter otp", "two-step",
+                        "passkey", "security key", "verify you are human", "approve sign-in",
+                        "enter the code", "authenticator app",
+                    )
+                    return any(page.locator(sel).count() > 0 for sel in CAPTCHA_SELECTORS) or any(m in txt for m in mfa_markers)
+
+                if has_security_challenge():
+                    record_session_status(self.owner_id, self.domain, "mfa_required")
+                    log_step("security_challenge_detected", "MFA/OTP/passkey/CAPTCHA detected; pausing for user.", mask)
+                    snap(page, "mfa_paused")
+                    return {"status": "blocked_human_verification_required", "submission_state": "not_submitted",
+                            "reason": "MFA/OTP/passkey or CAPTCHA challenge detected. Complete it in the visible browser window, then click Resume.",
+                            "current_url": page.url, "trace": list(trace), "screenshots": list(screenshots)}
+
                 cred = get_authorized_credential(self.owner_id, page.url)
                 if cred:
                     try:
                         user_inp = page.locator("input[type='email'], input[name*='email' i], input[name*='user' i], input[id*='email' i], input[id*='user' i]")
                         pass_inp = page.locator("input[type='password']")
-                        if user_inp.count() > 0 and user_inp.first.is_visible():
+                        user_vis = user_inp.count() > 0 and user_inp.first.is_visible()
+                        pass_vis = pass_inp.count() > 0 and pass_inp.first.is_visible()
+
+                        # Step 1 of two-step login (e.g., atoz-login.amazon.work: #login-email -> Continue)
+                        if user_vis and not pass_vis:
                             user_inp.first.fill(cred["username"])
-                        if pass_inp.count() > 0 and pass_inp.first.is_visible():
+                            next_btn = page.locator("button[type='submit'], input[type='submit'], button:has-text('Continue'), button:has-text('Next')")
+                            if next_btn.count() > 0:
+                                next_btn.first.click(timeout=8000)
+                                page.wait_for_timeout(2500)
+                                log_step("credential_email_step_submitted", f"Submitted authorized email step for {cred['domain']}", mask)
+                            if has_security_challenge():
+                                record_session_status(self.owner_id, self.domain, "mfa_required")
+                                snap(page, "mfa_paused_step2")
+                                return {"status": "blocked_human_verification_required", "submission_state": "not_submitted",
+                                        "reason": "MFA/OTP/passkey or CAPTCHA appeared after email step. Complete it manually, then click Resume.",
+                                        "current_url": page.url, "trace": list(trace), "screenshots": list(screenshots)}
+                            pass_inp = page.locator("input[type='password']")
+                            pass_vis = pass_inp.count() > 0 and pass_inp.first.is_visible()
+                        elif user_vis:
+                            user_inp.first.fill(cred["username"])
+
+                        # Step 2 (or single-step): fill password (never logged) and submit
+                        if pass_vis:
                             pass_inp.first.fill(cred["password"])
-                            submit_login = page.locator("button[type='submit'], input[type='submit'], button:has-text('Sign in'), button:has-text('Log in')")
+                            submit_login = page.locator("button[type='submit'], input[type='submit'], button:has-text('Sign in'), button:has-text('Log in'), button:has-text('Continue')")
                             if submit_login.count() > 0:
                                 submit_login.first.click(timeout=8000)
-                                page.wait_for_timeout(3000)
-                                log_step("credential_login_attempted", f"Submitted saved credentials for {cred['domain']}", mask)
+                                page.wait_for_timeout(3500)
+                                log_step("credential_login_attempted", f"Submitted authorized password step for {cred['domain']}", mask)
                     except Exception:
                         pass
                 if is_login_page(page):

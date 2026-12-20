@@ -110,6 +110,15 @@ def migrate() -> None:
                 created_at VARCHAR(40) NOT NULL,
                 updated_at VARCHAR(40) NOT NULL
             )""",
+            f"""CREATE TABLE IF NOT EXISTS discovery_schedule (
+                id INTEGER PRIMARY KEY,
+                interval_minutes INTEGER NOT NULL DEFAULT 360,
+                last_run_at VARCHAR(40),
+                last_success_at VARCHAR(40),
+                next_run_at VARCHAR(40),
+                last_status VARCHAR(64),
+                last_summary_json TEXT
+            )""",
         ):
             conn.exec_driver_sql(ddl)
         from sqlalchemy import inspect

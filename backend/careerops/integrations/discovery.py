@@ -13,6 +13,11 @@ from ..db import session
 from .ats import Board, SourceError, configured_boards, fetch_board
 
 EMPLOYERS_PATH = Path(__file__).resolve().parents[1] / "employers.json"
+EXCLUDED_EMPLOYERS = {"capgemini"}
+
+
+def is_excluded_employer(name: str | None) -> bool:
+    return bool(name and any(ex in name.strip().lower() for ex in EXCLUDED_EMPLOYERS))
 
 
 def utc_now() -> str:
@@ -40,20 +45,26 @@ def register_employers() -> None:
     config = json.loads(EMPLOYERS_PATH.read_text(encoding="utf-8"))
     with session() as db:
         for employer in config["employers"]:
+            excluded = is_excluded_employer(employer["name"])
             db.execute(text("INSERT INTO companies(name,website) VALUES(:name,:website) ON CONFLICT(name) DO NOTHING"), {
                 "name": employer["name"], "website": employer["career_url"]})
             db.execute(text("""INSERT INTO employer_registry(name,career_url,provider,board_id,source_provenance,source_url,verified_at,integration_status,enabled,registry_group,source_type)
               VALUES(:name,:career_url,:provider,:board_id,:provenance,:source_url,:verified_at,:status,:enabled,:group_name,:source_type)
               ON CONFLICT(name) DO UPDATE SET career_url=excluded.career_url,provider=excluded.provider,board_id=excluded.board_id,
               source_provenance=excluded.source_provenance,source_url=excluded.source_url,verified_at=excluded.verified_at,
-              registry_group=excluded.registry_group,source_type=excluded.source_type"""), {
+              registry_group=excluded.registry_group,source_type=excluded.source_type,
+              enabled=CASE WHEN lower(excluded.name) LIKE '%capgemini%' THEN FALSE ELSE employer_registry.enabled END"""), {
                 "name": employer["name"], "career_url": employer["career_url"], "provider": employer.get("provider"),
                 "board_id": employer.get("board_id"), "provenance": employer["source_provenance"], "source_url": employer["source_url"],
-                "verified_at": config["verified_at"], "status": employer["integration_status"], "enabled": employer["enabled"],
+                "verified_at": config["verified_at"], "status": "excluded_by_policy" if excluded else employer["integration_status"],
+                "enabled": False if excluded else employer["enabled"],
                 "group_name": employer["registry_group"], "source_type": employer["source_type"]})
 
 
 async def sync_board(board: Board, *, client=None) -> dict:
+    if is_excluded_employer(board.company):
+        return {"provider": board.provider, "board_id": board.board_id, "company": board.company, "status": "excluded",
+                "jobs_returned": 0, "jobs_upserted": 0, "duplicates": 0, "retry_count": 0, "error": "Excluded by candidate policy.", "fetched_at": utc_now()}
     board_ids = register_boards([board])
     db_board_id = board_ids[(board.provider, board.board_id, board.region)]
     started = utc_now()
@@ -169,3 +180,45 @@ def seed_development_fixtures() -> None:
             app_id = db.execute(text("INSERT INTO applications(job_id,status,idempotency_key,last_activity_at) VALUES(:job,'prepared','fixture-app-northstar',:now) RETURNING id"), {"job": job_id, "now": now}).scalar_one()
             db.execute(text("INSERT INTO application_events(application_id,event_type,detail,created_at) VALUES(:app,'prepared','Development fixture application; no employer submission occurred.',:now)"), {"app": app_id, "now": now})
             db.execute(text("INSERT INTO pending_tasks(application_id,title,description,status,created_at) VALUES(:app,'Confirm years of product operations experience','Fixture task; resolve only after candidate verification.','pending',:now)"), {"app": app_id, "now": now})
+
+
+def get_discovery_schedule(default_interval_minutes: int = 360) -> dict:
+    with session() as db:
+        row = db.execute(text("SELECT id,interval_minutes,last_run_at,last_success_at,next_run_at,last_status,last_summary_json FROM discovery_schedule WHERE id=1")).mappings().first()
+        if not row:
+            db.execute(text("INSERT INTO discovery_schedule(id,interval_minutes) VALUES(1,:interval) ON CONFLICT(id) DO NOTHING"), {"interval": default_interval_minutes})
+            row = db.execute(text("SELECT id,interval_minutes,last_run_at,last_success_at,next_run_at,last_status,last_summary_json FROM discovery_schedule WHERE id=1")).mappings().first()
+    data = dict(row)
+    data["last_summary"] = json.loads(data.pop("last_summary_json") or "{}")
+    return data
+
+
+def record_discovery_run(results: list[dict], *, interval_minutes: int = 360) -> dict:
+    from datetime import timedelta
+
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
+    next_run = (now_dt + timedelta(minutes=interval_minutes)).isoformat()
+    summary = refresh_summary(results)
+    last_success = now if summary["status"] in ("completed", "partially_completed") else None
+    with session() as db:
+        prev = db.execute(text("SELECT last_success_at FROM discovery_schedule WHERE id=1")).scalar_one_or_none()
+        db.execute(text("""INSERT INTO discovery_schedule(id,interval_minutes,last_run_at,last_success_at,next_run_at,last_status,last_summary_json)
+            VALUES(1,:interval,:now,:last_ok,:next,:status,:summary)
+            ON CONFLICT(id) DO UPDATE SET interval_minutes=excluded.interval_minutes,last_run_at=excluded.last_run_at,
+            last_success_at=COALESCE(excluded.last_success_at,discovery_schedule.last_success_at),
+            next_run_at=excluded.next_run_at,last_status=excluded.last_status,last_summary_json=excluded.last_summary_json"""), {
+            "interval": interval_minutes, "now": now, "last_ok": last_success or prev, "next": next_run,
+            "status": summary["status"], "summary": json.dumps(summary),
+        })
+    return get_discovery_schedule(interval_minutes)
+
+
+async def run_scheduled_discovery_if_due(*, interval_minutes: int = 360) -> dict:
+    sched = get_discovery_schedule(interval_minutes)
+    now = utc_now()
+    if sched.get("next_run_at") and str(sched["next_run_at"]) > now:
+        return {"ran": False, "schedule": sched}
+    results = await refresh_configured_boards()
+    updated = record_discovery_run(results, interval_minutes=int(sched.get("interval_minutes") or interval_minutes))
+    return {"ran": True, "summary": refresh_summary(results), "schedule": updated, "items": results}

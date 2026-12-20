@@ -10,7 +10,7 @@ from typing import Any
 # as Senior/Associate are intentionally not interpreted as years.
 _NUMBER = r"(\d+(?:\.\d+)?)"
 MINIMUM_PATTERNS = (
-    re.compile(rf"\b(?:minimum(?: of)?|at least)\s+{_NUMBER}\s*(?:\+\s*)?(?:years?|yrs?)\b", re.I),
+    re.compile(rf"\b(?:minimum(?: of)?|at least|requires?)\s+{_NUMBER}\s*(?:\+\s*)?(?:years?|yrs?)\b", re.I),
     re.compile(rf"\b{_NUMBER}\s*\+\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[A-Za-z-]+\s+){{0,3}}experience\b", re.I),
 )
 RANGE_PATTERNS = (
@@ -98,6 +98,10 @@ def fact_map(rows) -> dict[str, dict[str, Any]]:
     return facts
 
 
+MAX_ALLOWED_MIN_EXPERIENCE = 3.0
+EXCLUDED_EMPLOYERS = ("capgemini",)
+
+
 def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_preferences: dict[str, Any] | None = None) -> dict[str, Any]:
     text = _job_text(job)
     reasons: list[str] = []
@@ -105,6 +109,11 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
     missing: list[str] = []
     failed: list[str] = []
     unknown_hard = False
+    experience_gap_warning: str | None = None
+    experience_gap_years: float | None = None
+    if any(ex in str(job.get("company", "")).casefold() for ex in EXCLUDED_EMPLOYERS):
+        failed.append("excluded_employer")
+        reasons.append("Excluded by candidate policy: Capgemini is permanently excluded.")
     low, high, exp_evidence, ambiguous_exp = experience_requirement(job)
     years_fact = facts.get("years_experience")
     if ambiguous_exp:
@@ -124,7 +133,22 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
                 requirement = f"Explicit minimum: {low:g} years" + (f" (stated range up to {high:g} years)" if high is not None else "")
                 reasons.append(f"{requirement}. Candidate has {actual:g} years ({label}).")
                 if not meets:
-                    failed.append("years_experience")
+                    experience_gap_years = round(low - actual, 2)
+                    if low <= MAX_ALLOWED_MIN_EXPERIENCE:
+                        experience_gap_warning = (
+                            f"Experience gap warning: below stated minimum by {experience_gap_years:g} year(s) "
+                            f"(role states {low:g} years minimum; candidate has {actual:g} years). "
+                            "Allowed for review/preparation under the <=3-year minimum policy."
+                        )
+                        reasons.append(experience_gap_warning)
+                        unknown_hard = True
+                    else:
+                        experience_gap_warning = (
+                            f"Excluded by experience policy: minimum {low:g} years exceeds the 3-year allowed ceiling "
+                            f"(candidate has {actual:g} years; gap of {experience_gap_years:g} year(s))."
+                        )
+                        reasons.append(experience_gap_warning)
+                        failed.append("years_experience")
             except (ValueError, TypeError):
                 reasons.append("Experience requirement found, but the stored candidate value is not numeric.")
                 missing.append("years_experience")
@@ -195,6 +219,7 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
         reasons.append("No explicit hard requirements were found in the supplied job description.")
     return {"eligibility": eligibility, "reasons": reasons, "evidence": evidence, "matched_verified_skills": overlaps,
             "required_years": low if not ambiguous_exp else None, "required_experience_max": high,
+            "experience_gap_years": experience_gap_years, "experience_gap_warning": experience_gap_warning,
             "required_skills": mandatory, "preferred_skills": preferred, "matched_required_skills": matched_required,
             "matched_preferred_skills": matched_preferred, "missing_requirements": list(dict.fromkeys(missing)),
             "skill_match_quality": "unknown" if not skill_names else "matched" if overlaps else "no_verified_overlap",

@@ -55,7 +55,7 @@ export default function EmployerCredentials({ setError }: { setError: (message: 
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [employer, setEmployer] = useState('Amazon');
-  const [domain, setDomain] = useState('amazon.jobs');
+  const [domain, setDomain] = useState('atoz-login.amazon.work');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
 
@@ -163,7 +163,16 @@ export default function EmployerCredentials({ setError }: { setError: (message: 
         <form onSubmit={submit} className="profile-form">
           <div className="filter-grid">
             <label>Employer<input required maxLength={160} value={employer} onChange={e => setEmployer(e.target.value)} placeholder="Amazon" /></label>
-            <label>Authorized domain<input required maxLength={200} value={domain} onChange={e => setDomain(e.target.value)} placeholder="amazon.work" /></label>
+            <label>Authorized domain<input required maxLength={200} list="authorized-domains" value={domain} onChange={e => setDomain(e.target.value)} placeholder="atoz-login.amazon.work" />
+              <datalist id="authorized-domains">
+                <option value="atoz-login.amazon.work" />
+                <option value="amazon.work" />
+                <option value="amazon.jobs" />
+                <option value="job-boards.greenhouse.io" />
+                <option value="jobs.lever.co" />
+                <option value="jobs.ashbyhq.com" />
+              </datalist>
+            </label>
             <label>Username / email<input required maxLength={255} value={username} onChange={e => setUsername(e.target.value)} placeholder="you@example.com" /></label>
             <label>Password<input type="password" required maxLength={512} value={password} onChange={e => setPassword(e.target.value)} placeholder="Stored encrypted locally" /></label>
           </div>
