@@ -36,7 +36,7 @@ from .scam_risk import PERSONAL_EMAIL_PATTERN, assess_scam_risk
 from .application_materials import build_application_materials
 from .browser_executor import execute_browser_application
 from .browser_sessions import resume_browser_session, start_browser_session, submit_browser_session
-from .credential_vault import delete_credential, list_credentials, update_credential_state, upsert_credential
+from .credential_vault import delete_credential, list_credentials, update_credential_state, upsert_credential, validate_credential_domain
 from .portal_forms import inspect_portal_form, map_candidate_to_portal_fields
 from .referral_drafts import build_referral_draft
 from .integrations.ats import configured_boards
@@ -1317,26 +1317,148 @@ class EmployerCredentialUpdateInput(BaseModel):
     password: str | None = Field(default=None, min_length=1, max_length=512)
 
 
+_CRED_LOCK = __import__("threading").Lock()
+_EPHEMERAL_CRED_OPS: dict[str, list[dict]] = {}
+_EPHEMERAL_CRED_RESULTS: dict[str, dict] = {}
+_SYNCED_CRED_META: dict[str, list[dict]] = {}
+_SEEN_CRED_NONCES: dict[tuple[str, int, str], float] = {}
+
+
+class LocalDevicePublicKeyInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    public_key_spki: str = Field(min_length=100, max_length=4096)
+
+
+class SealedCredentialRelayInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    device_id: int = Field(ge=1)
+    action: Literal["upsert", "update"] = "upsert"
+    domain: str = Field(min_length=3, max_length=200)
+    nonce: str = Field(min_length=12, max_length=128)
+    expires_at: str = Field(min_length=10, max_length=64)
+    key_fingerprint: str = Field(min_length=64, max_length=64)
+    ciphertext_b64: str = Field(min_length=16, max_length=8192)
+
+
+def _require_online_device(owner_id: str, device_id: int | None = None, expected_fingerprint: str | None = None) -> dict:
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
+    with session() as db:
+        if device_id is not None:
+            dev = db.execute(text("""SELECT id,device_name,last_seen_at,revoked,public_key_spki,key_fingerprint FROM local_devices
+                WHERE id=:id AND owner_id=:owner"""), {"id": device_id, "owner": owner_id}).mappings().first()
+            if not dev:
+                raise HTTPException(404, "Paired local device not found.")
+            if dev["revoked"]:
+                raise HTTPException(409, "Selected local device has been revoked.")
+            if not dev["last_seen_at"] or str(dev["last_seen_at"]) < cutoff:
+                raise HTTPException(409, "Local Windows Agent must be online to handle sealed credentials.")
+        else:
+            dev = db.execute(text("""SELECT id,device_name,last_seen_at,revoked,public_key_spki,key_fingerprint FROM local_devices
+                WHERE owner_id=:owner AND revoked=FALSE AND last_seen_at IS NOT NULL AND last_seen_at>=:cutoff
+                ORDER BY last_seen_at DESC LIMIT 1"""), {"owner": owner_id, "cutoff": cutoff}).mappings().first()
+    if not dev:
+        raise HTTPException(409, "Local Windows Agent must be paired and online to manage DPAPI credentials.")
+    if expected_fingerprint is not None:
+        if not dev["public_key_spki"] or dev["key_fingerprint"] != expected_fingerprint:
+            raise HTTPException(409, "Device public key fingerprint mismatch; refresh device status and retry.")
+    return dict(dev)
+
+
+def _relay_cred_op(owner_id: str, op: dict, *, device_id: int | None = None, expected_fingerprint: str | None = None) -> dict:
+    dev = _require_online_device(owner_id, device_id=device_id, expected_fingerprint=expected_fingerprint)
+    op_id = secrets.token_hex(12)
+    payload = {**op, "op_id": op_id, "device_id": dev["id"], "expires_mono": __import__("time").monotonic() + 60.0}
+    with _CRED_LOCK:
+        _EPHEMERAL_CRED_OPS.setdefault(owner_id, []).append(payload)
+    deadline = __import__("time").monotonic() + 12.0
+    while __import__("time").monotonic() < deadline:
+        with _CRED_LOCK:
+            if op_id in _EPHEMERAL_CRED_RESULTS:
+                res = _EPHEMERAL_CRED_RESULTS.pop(op_id)
+                if not res.get("ok"):
+                    raise HTTPException(400, res.get("error") or "Local credential operation failed.")
+                return res
+        __import__("time").sleep(0.2)
+    with _CRED_LOCK:
+        _EPHEMERAL_CRED_OPS[owner_id] = [o for o in _EPHEMERAL_CRED_OPS.get(owner_id, []) if o.get("op_id") != op_id]
+    raise HTTPException(504, "Local Windows Agent did not respond in time.")
+
+
+def _use_local_vault() -> bool:
+    return os.name == "nt"
+
+
 @private.get("/credentials")
 def get_employer_credentials(owner_id: str = Depends(require_access)) -> dict:
-    if os.name != "nt":
-        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
-    items = list_credentials(owner_id)
+    if _use_local_vault():
+        items = list_credentials(owner_id)
+        return {"items": items, "count": len(items)}
+    with _CRED_LOCK:
+        items = list(_SYNCED_CRED_META.get(owner_id, []))
     return {"items": items, "count": len(items)}
+
+
+@private.post("/credentials/sealed")
+def relay_sealed_employer_credential(body: SealedCredentialRelayInput, owner_id: str = Depends(require_access)) -> dict:
+    """Relay browser-encrypted (RSA-OAEP SHA-256) credential envelope to the paired Windows Local Agent.
+
+    Render never receives or stores plaintext employer passwords.
+    """
+    try:
+        norm_domain = validate_credential_domain(body.domain)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    try:
+        exp_dt = datetime.fromisoformat(body.expires_at.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(400, "Invalid expires_at timestamp.")
+    now_dt = datetime.now(timezone.utc)
+    if exp_dt <= now_dt or exp_dt > now_dt + timedelta(seconds=120):
+        raise HTTPException(400, "Sealed credential envelope must expire within 120 seconds.")
+    nonce_key = (owner_id, body.device_id, body.nonce)
+    now_mono = __import__("time").monotonic()
+    with _CRED_LOCK:
+        for k, seen_at in list(_SEEN_CRED_NONCES.items()):
+            if now_mono - seen_at > 600:
+                _SEEN_CRED_NONCES.pop(k, None)
+        if nonce_key in _SEEN_CRED_NONCES:
+            raise HTTPException(409, "Replay detected: credential nonce already used.")
+        _SEEN_CRED_NONCES[nonce_key] = now_mono
+    res = _relay_cred_op(
+        owner_id,
+        {
+            "action": body.action,
+            "domain": norm_domain,
+            "nonce": body.nonce,
+            "expires_at": body.expires_at,
+            "key_fingerprint": body.key_fingerprint,
+            "ciphertext_b64": body.ciphertext_b64,
+        },
+        device_id=body.device_id,
+        expected_fingerprint=body.key_fingerprint,
+    )
+    return {"item": res["item"]}
 
 
 @private.post("/credentials")
 def save_employer_credential(body: EmployerCredentialCreateInput, owner_id: str = Depends(require_access)) -> dict:
-    if os.name != "nt":
-        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
-    item = upsert_credential(owner_id, employer=body.employer, domain=body.domain, username=body.username, password=body.password, enabled=body.enabled)
+    try:
+        norm_domain = validate_credential_domain(body.domain)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    if not _use_local_vault():
+        raise HTTPException(400, "Plaintext credential relay is disabled. Encrypt credentials client-side using the paired Windows device public key via /api/credentials/sealed.")
+    item = upsert_credential(owner_id, employer=body.employer, domain=norm_domain, username=body.username, password=body.password, enabled=body.enabled)
     return {"item": item}
 
 
 @private.patch("/credentials/{cred_id}")
 def patch_employer_credential(cred_id: str, body: EmployerCredentialUpdateInput, owner_id: str = Depends(require_access)) -> dict:
-    if os.name != "nt":
-        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
+    if not _use_local_vault():
+        if body.password is not None:
+            raise HTTPException(400, "Plaintext credential relay is disabled. Encrypt password updates client-side via /api/credentials/sealed.")
+        res = _relay_cred_op(owner_id, {"action": "update_meta", "cred_id": cred_id, "enabled": body.enabled, "username": body.username})
+        return {"item": res["item"]}
     item = update_credential_state(owner_id, cred_id, enabled=body.enabled, password=body.password, username=body.username)
     if not item:
         raise HTTPException(404, "Employer credential not found")
@@ -1345,10 +1467,11 @@ def patch_employer_credential(cred_id: str, body: EmployerCredentialUpdateInput,
 
 @private.delete("/credentials/{cred_id}")
 def remove_employer_credential(cred_id: str, owner_id: str = Depends(require_access)) -> dict:
-    if os.name != "nt":
-        raise HTTPException(501, "Employer credential vault uses Windows DPAPI and runs only on the local Windows agent.")
-    if not delete_credential(owner_id, cred_id):
-        raise HTTPException(404, "Employer credential not found")
+    if _use_local_vault():
+        if not delete_credential(owner_id, cred_id):
+            raise HTTPException(404, "Employer credential not found")
+        return {"deleted": True}
+    _relay_cred_op(owner_id, {"action": "delete", "cred_id": cred_id})
     return {"deleted": True}
 
 
@@ -1453,11 +1576,30 @@ def rotate_local_device_token(device_id: int, owner_id: str = Depends(require_ac
     return {"device_id": device_id, "device_token": raw_token}
 
 
+@app.post("/api/local-agent/keys/register")
+def register_local_device_key(body: LocalDevicePublicKeyInput, device: dict = Depends(_require_device)) -> dict:
+    """Register the paired device's RSA-OAEP SPKI public key (private key stays DPAPI-encrypted on Windows)."""
+    import base64
+
+    try:
+        der = base64.b64decode(body.public_key_spki.strip(), validate=True)
+    except Exception:
+        raise HTTPException(400, "public_key_spki must be valid base64 DER.")
+    if len(der) < 100 or len(der) > 2048:
+        raise HTTPException(400, "Invalid SPKI public key length.")
+    fp = hashlib.sha256(der).hexdigest()
+    with session() as db:
+        db.execute(text("UPDATE local_devices SET public_key_spki=:pub,key_fingerprint=:fp WHERE id=:id AND owner_id=:owner"), {
+            "pub": body.public_key_spki.strip(), "fp": fp, "id": device["id"], "owner": device["owner_id"],
+        })
+    return {"device_id": device["id"], "key_fingerprint": fp}
+
+
 @private.get("/local-agent/devices")
 def list_local_devices(owner_id: str = Depends(require_access)) -> dict:
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
     with session() as db:
-        rows = db.execute(text("SELECT id,device_name,scopes,revoked,created_at,last_seen_at FROM local_devices WHERE owner_id=:owner ORDER BY id DESC"), {"owner": owner_id}).mappings().all()
+        rows = db.execute(text("SELECT id,device_name,scopes,public_key_spki,key_fingerprint,revoked,created_at,last_seen_at FROM local_devices WHERE owner_id=:owner ORDER BY id DESC"), {"owner": owner_id}).mappings().all()
     items = []
     for r in rows:
         item = dict(r)
@@ -1520,6 +1662,15 @@ def queue_local_browser_task(workflow_id: int, body: LocalTaskQueueInput, owner_
 def claim_next_local_task(device: dict = Depends(_require_device)) -> dict:
     if "tasks:read" not in device["scopes"].split(","):
         raise HTTPException(403, "Device lacks tasks:read scope.")
+    now_mono = __import__("time").monotonic()
+    with _CRED_LOCK:
+        ops = [o for o in _EPHEMERAL_CRED_OPS.get(device["owner_id"], []) if o.get("expires_mono", 0) > now_mono]
+        idx = next((i for i, o in enumerate(ops) if o.get("device_id") in (None, device["id"])), None)
+        if idx is not None:
+            pending_op = ops.pop(idx)
+            _EPHEMERAL_CRED_OPS[device["owner_id"]] = ops
+            return {"task": None, "cred_op": pending_op, "owner_id": device["owner_id"], "device_id": device["id"]}
+        _EPHEMERAL_CRED_OPS[device["owner_id"]] = ops
     now_dt = datetime.now(timezone.utc)
     now = now_dt.isoformat()
     lease_expires = (now_dt + timedelta(minutes=10)).isoformat()
@@ -1548,6 +1699,29 @@ def claim_next_local_task(device: dict = Depends(_require_device)) -> dict:
                 payload["resume_doc_b64"] = base64.b64encode(bytes(doc["content"])).decode("ascii")
                 payload["resume_filename"] = doc["original_filename"]
         return {"task": {"id": row["id"], "workflow_id": row["workflow_id"], "action": row["action"], "portal_url": row["portal_url"], "payload": payload, "lease_expires_at": lease_expires}}
+
+
+@app.post("/api/local-agent/credentials/sync")
+def sync_local_agent_credentials(body: dict, device: dict = Depends(_require_device)) -> dict:
+    """Receive masked credential metadata only (never passwords or DPAPI blobs) from an online paired device."""
+    items = body.get("items")
+    if isinstance(items, list):
+        safe_items = [
+            {k: v for k, v in item.items() if k in {"id", "employer", "domain", "username_masked", "enabled", "session_status", "last_authenticated_at", "updated_at", "browser_profile_exists"}}
+            for item in items if isinstance(item, dict)
+        ]
+        with _CRED_LOCK:
+            _SYNCED_CRED_META[device["owner_id"]] = safe_items
+    op_id = body.get("op_id")
+    if isinstance(op_id, str) and op_id:
+        with _CRED_LOCK:
+            _EPHEMERAL_CRED_RESULTS[op_id] = {
+                "ok": bool(body.get("ok")),
+                "item": body.get("item"),
+                "deleted": body.get("deleted"),
+                "error": body.get("error"),
+            }
+    return {"synced": True}
 
 
 @app.get("/api/local-agent/documents/{document_id}/content")

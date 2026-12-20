@@ -123,6 +123,7 @@ export const api = {
   status: (id: number, status: string, evidenceUrl?: string) => request(`/applications/${id}/status`, { method: 'PATCH', body: JSON.stringify({ status, evidence_url: evidenceUrl }) }),
   credentials: () => request<{ items: EmployerCredential[]; count: number }>('/credentials'),
   saveCredential: (value: { employer: string; domain: string; username: string; password: string; enabled?: boolean }) => request<{ item: EmployerCredential }>('/credentials', { method: 'POST', body: JSON.stringify(value) }),
+  saveSealedCredential: (value: { device_id: number; action: 'upsert' | 'update'; domain: string; nonce: string; expires_at: string; key_fingerprint: string; ciphertext_b64: string }) => request<{ item: EmployerCredential }>('/credentials/sealed', { method: 'POST', body: JSON.stringify(value) }),
   updateCredential: (id: string, value: { enabled?: boolean; username?: string; password?: string }) => request<{ item: EmployerCredential }>(`/credentials/${id}`, { method: 'PATCH', body: JSON.stringify(value) }),
   deleteCredential: (id: string) => request<{ deleted: boolean }>(`/credentials/${id}`, { method: 'DELETE' }),
   localDevices: () => request<{ items: LocalDevice[]; count: number }>('/local-agent/devices'),

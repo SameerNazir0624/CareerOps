@@ -90,6 +90,8 @@ def migrate() -> None:
                 device_name VARCHAR(160) NOT NULL,
                 token_hash VARCHAR(64) NOT NULL UNIQUE,
                 scopes VARCHAR(300) NOT NULL,
+                public_key_spki TEXT,
+                key_fingerprint VARCHAR(64),
                 revoked BOOLEAN NOT NULL DEFAULT FALSE,
                 created_at VARCHAR(40) NOT NULL,
                 last_seen_at VARCHAR(40)
@@ -110,6 +112,13 @@ def migrate() -> None:
             )""",
         ):
             conn.exec_driver_sql(ddl)
+        from sqlalchemy import inspect
+
+        existing_cols = {col["name"] for col in inspect(conn).get_columns("local_devices")}
+        if "public_key_spki" not in existing_cols:
+            conn.exec_driver_sql("ALTER TABLE local_devices ADD COLUMN public_key_spki TEXT")
+        if "key_fingerprint" not in existing_cols:
+            conn.exec_driver_sql("ALTER TABLE local_devices ADD COLUMN key_fingerprint VARCHAR(64)")
 
 
 def dispose_engines() -> None:

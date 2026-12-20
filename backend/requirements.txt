@@ -7,3 +7,4 @@ alembic>=1.13,<2
 psycopg[binary]>=3.2,<4
 itsdangerous>=2.2,<3
 pypdf>=5,<7
+cryptography>=42,<48

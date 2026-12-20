@@ -242,3 +242,141 @@ def test_local_devices_online_and_summary_readiness(agent_env):
     sum_revoked = client.get("/api/summary", headers=h).json()["readiness"]
     assert sum_revoked["local_agent_paired"] is False
     assert sum_revoked["local_agent_online"] is False
+
+
+
+def test_ephemeral_credential_relay_when_backend_is_posix(agent_env, monkeypatch, tmp_path):
+    import base64
+    import json
+    import threading
+    import time
+    from datetime import datetime, timedelta, timezone
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import padding
+    from careerops import main as main_mod
+    from careerops.local_agent import register_device_public_key
+
+    monkeypatch.setenv("CAREEROPS_AGENT_KEYS_PATH", str(tmp_path / "agent_keys.json"))
+    client, _, _ = agent_env
+    tok = client.post("/api/auth/login", json={"password": "agent-test-pass"}).json()["access_token"]
+    h = {"Authorization": f"Bearer {tok}"}
+
+    pair = client.post("/api/local-agent/pair", headers=h, json={"device_name": "Relay PC"}).json()
+    ex = client.post("/api/local-agent/exchange", json={"pairing_code": pair["pairing_code"]}).json()
+    dev_id = ex["device_id"]
+    dev_token = ex["device_token"]
+
+    # Register Windows Local Agent RSA-OAEP public key (private key stays DPAPI-encrypted on Windows)
+    pub_info = register_device_public_key(client, dev_token, dev_id)
+    raw_keys_file = (tmp_path / "agent_keys.json").read_text(encoding="utf-8")
+    assert "dpapi:" in raw_keys_file
+    assert "PRIVATE KEY" not in raw_keys_file
+
+    # Simulate Render Linux backend (_use_local_vault() == False)
+    monkeypatch.setattr(main_mod, "_use_local_vault", lambda: False)
+
+    # Plaintext POST /api/credentials MUST be rejected on Render Linux
+    r_plain = client.post("/api/credentials", headers=h, json={
+        "employer": "Amazon", "domain": "amazon.jobs", "username": "cand@example.com", "password": "MySecretPassword!1",
+    })
+    assert r_plain.status_code == 400
+    assert "Plaintext credential relay is disabled" in r_plain.json()["detail"]
+
+    # Bring device online via poll
+    assert client.get("/api/local-agent/tasks/next", headers={"Authorization": f"Bearer {dev_token}"}).status_code == 200
+
+    # Helper to encrypt using ONLY the public key registered on Render
+    pub_der = base64.b64decode(pub_info["public_key_spki"])
+    pub_key = serialization.load_der_public_key(pub_der)
+
+    def seal(payload: dict) -> str:
+        import os as _os
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+        aes_key = AESGCM.generate_key(bit_length=256)
+        iv = _os.urandom(12)
+        ct = AESGCM(aes_key).encrypt(iv, json.dumps(payload).encode("utf-8"), None)
+        ek = pub_key.encrypt(
+            aes_key,
+            padding.OAEP(mgf=padding.MGF1(algorithm=hashes.SHA256()), algorithm=hashes.SHA256(), label=None),
+        )
+        envelope = json.dumps({
+            "v": 1,
+            "ek": base64.b64encode(ek).decode("ascii"),
+            "iv": base64.b64encode(iv).decode("ascii"),
+            "ct": base64.b64encode(ct).decode("ascii"),
+        }).encode("utf-8")
+        return base64.b64encode(envelope).decode("ascii")
+
+    # Reject disallowed domain
+    expires_at = (datetime.now(timezone.utc) + timedelta(seconds=90)).isoformat()
+    r_bad_dom = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "evil-phishing.example", "nonce": "nonce-bad-domain-1",
+        "expires_at": expires_at, "key_fingerprint": pub_info["key_fingerprint"], "ciphertext_b64": "AAAA" * 16,
+    })
+    assert r_bad_dom.status_code == 400
+
+    # Reject wrong fingerprint
+    r_bad_fp = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "amazon.jobs", "nonce": "nonce-bad-fp-1234",
+        "expires_at": expires_at, "key_fingerprint": "0" * 64, "ciphertext_b64": "AAAA" * 16,
+    })
+    assert r_bad_fp.status_code == 409
+
+    # Reject expired envelope
+    r_exp = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "amazon.jobs", "nonce": "nonce-expired-123",
+        "expires_at": "2020-01-01T00:00:00+00:00", "key_fingerprint": pub_info["key_fingerprint"], "ciphertext_b64": "AAAA" * 16,
+    })
+    assert r_exp.status_code == 400
+
+    # Valid browser-side sealed payload -> server sees ONLY ciphertext
+    nonce = "nonce-valid-e2e-0001"
+    ct_b64 = seal({
+        "nonce": nonce, "owner_id": "self", "device_id": dev_id, "action": "upsert",
+        "employer": "Amazon", "domain": "amazon.jobs", "username": "cand@example.com",
+        "password": "MySecretPassword!1", "enabled": True, "expires_at": expires_at,
+    })
+    assert "MySecretPassword" not in ct_b64
+
+    # Render cannot decrypt the ciphertext using public_key_spki alone
+    assert not hasattr(pub_key, "decrypt")
+
+    # Background Windows Local Agent decrypts locally & saves to DPAPI vault
+    def _agent_worker():
+        time.sleep(0.25)
+        process_one_local_task(client, dev_token, owner_id="local-development")
+
+    t = threading.Thread(target=_agent_worker, daemon=True)
+    t.start()
+    saved = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "amazon.jobs", "nonce": nonce,
+        "expires_at": expires_at, "key_fingerprint": pub_info["key_fingerprint"], "ciphertext_b64": ct_b64,
+    })
+    t.join(timeout=5)
+    assert saved.status_code == 200, saved.text
+    item = saved.json()["item"]
+    assert item["domain"] == "amazon.jobs"
+    assert item["username_masked"] == "c***@example.com"
+    assert "MySecretPassword" not in str(saved.json())
+
+    # Replay with the same nonce MUST be rejected
+    r_replay = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "amazon.jobs", "nonce": nonce,
+        "expires_at": expires_at, "key_fingerprint": pub_info["key_fingerprint"], "ciphertext_b64": ct_b64,
+    })
+    assert r_replay.status_code == 409
+
+    # Synced metadata is visible via GET /api/credentials without secrets
+    listed = client.get("/api/credentials", headers=h)
+    assert listed.status_code == 200
+    assert listed.json()["count"] == 1
+    assert "MySecretPassword" not in str(listed.json())
+
+    # Revoking device blocks subsequent sealed credential operations
+    assert client.post(f"/api/local-agent/devices/{dev_id}/revoke", headers=h).status_code == 200
+    r_revoked = client.post("/api/credentials/sealed", headers=h, json={
+        "device_id": dev_id, "action": "upsert", "domain": "amazon.work", "nonce": "nonce-after-revoke",
+        "expires_at": expires_at, "key_fingerprint": pub_info["key_fingerprint"], "ciphertext_b64": ct_b64,
+    })
+    assert r_revoked.status_code == 409

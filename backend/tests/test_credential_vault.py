@@ -137,3 +137,20 @@ def test_persistent_browser_profile_logs_in_and_reuses_cookie_session(monkeypatc
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+
+def test_credential_domain_allowlist_and_dpapi_device_token_persistence(monkeypatch, tmp_path):
+    from careerops.credential_vault import load_device_token, save_device_token, validate_credential_domain
+
+    monkeypatch.setenv("CAREEROPS_AGENT_TOKEN_PATH", str(tmp_path / "agent_token.json"))
+    assert validate_credential_domain("amazon.jobs") == "amazon.jobs"
+    assert validate_credential_domain("atoz-login.amazon.work") == "atoz-login.amazon.work"
+    with pytest.raises(ValueError, match="allowlist"):
+        validate_credential_domain("evil-phishing.example")
+
+    save_device_token("https://careerops-api-3zxy.onrender.com", 1, "secret-device-token-xyz")
+    raw = (tmp_path / "agent_token.json").read_text(encoding="utf-8")
+    assert "secret-device-token-xyz" not in raw
+    assert "dpapi:" in raw
+    assert load_device_token("https://careerops-api-3zxy.onrender.com") == (1, "secret-device-token-xyz")
