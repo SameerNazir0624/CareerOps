@@ -385,3 +385,44 @@ def test_overview_reconciles_rejected_and_unclassified_fact_counts(client):
         ov["auto_accepted_count"] + ov["manual_confirmed_count"] + ov["pending_confirmation_count"] + ov["unresolved_conflicts"] + ov["rejected_count"] + ov["unclassified_count"]
     )
     assert "accepted and confirmed" not in ov["profile_completeness_basis"].lower()
+
+
+
+def test_preferences_update_rejects_updated_at_and_preserves_facts(client):
+    doc = upload(client, pdf_with_text("Pref Test\nPython SQL"), primary=True).json()["document"]
+    before_facts = client.get("/api/candidate-knowledge").json()["facts"]
+
+    # Sending server-managed updated_at MUST still fail with 422 (strict extra="forbid")
+    bad = client.put("/api/candidate-knowledge/preferences", json={
+        "minimum_experience": 1.0,
+        "updated_at": "2026-12-20T00:00:00+00:00",
+    })
+    assert bad.status_code == 422
+    assert "updated_at" in str(bad.json()).lower()
+
+    # Valid editable payload succeeds and updates server-generated updated_at
+    first = client.put("/api/candidate-knowledge/preferences", json={
+        "minimum_experience": 1.0,
+        "maximum_experience": 3.0,
+        "locations": ["Mumbai", "Bengaluru"],
+    })
+    assert first.status_code == 200
+    ts1 = first.json()["updated_at"]
+    assert ts1
+
+    second = client.put("/api/candidate-knowledge/preferences", json={
+        "minimum_experience": 1.5,
+        "maximum_experience": 3.0,
+    })
+    assert second.status_code == 200
+    assert second.json()["minimum_experience"] == 1.5
+    assert second.json()["updated_at"] >= ts1
+
+    # Invalid extra field still fails with 422
+    extra = client.put("/api/candidate-knowledge/preferences", json={"unknown_field": "x"})
+    assert extra.status_code == 422
+
+    # Resume and facts unchanged
+    after = client.get("/api/candidate-knowledge").json()
+    assert after["documents"][0]["id"] == doc["id"]
+    assert len(after["facts"]) == len(before_facts)

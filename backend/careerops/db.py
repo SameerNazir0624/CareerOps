@@ -119,6 +119,21 @@ def migrate() -> None:
                 last_status VARCHAR(64),
                 last_summary_json TEXT
             )""",
+            f"""CREATE TABLE IF NOT EXISTS autonomous_runs (
+                id {pk},
+                trigger VARCHAR(40) NOT NULL,
+                status VARCHAR(40) NOT NULL,
+                started_at VARCHAR(40) NOT NULL,
+                finished_at VARCHAR(40),
+                lease_expires_at VARCHAR(40),
+                fetched_count INTEGER NOT NULL DEFAULT 0,
+                eligible_count INTEGER NOT NULL DEFAULT 0,
+                workflows_created INTEGER NOT NULL DEFAULT 0,
+                tasks_queued INTEGER NOT NULL DEFAULT 0,
+                failed_count INTEGER NOT NULL DEFAULT 0,
+                error_summary TEXT,
+                summary_json TEXT
+            )""",
         ):
             conn.exec_driver_sql(ddl)
         from sqlalchemy import inspect

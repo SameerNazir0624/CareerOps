@@ -1034,7 +1034,7 @@ def prepare_application_materials(workflow_id: int, body: ApplicationMaterialsIn
             raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = _candidate_facts(db, owner_id)
         evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
-        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+        if evaluation["eligibility"] == "ineligible":
             raise HTTPException(409, "Application materials require an eligible or potentially eligible job; review unknown or failed requirements first.")
         materials = build_application_materials(job, facts, body.questions)
         draft = json.loads(workflow["draft_data"] or "{}")
@@ -1061,7 +1061,7 @@ def prepare_referral_draft(workflow_id: int, body: ReferralDraftInput, owner_id:
             raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = _candidate_facts(db, owner_id)
         evaluation = evaluate_job(job, fact_map(facts), _career_preferences(db, owner_id))
-        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+        if evaluation["eligibility"] == "ineligible":
             raise HTTPException(409, "Referral drafts require an eligible or potentially eligible job.")
         try:
             referral = build_referral_draft(job, facts, body.model_dump())
@@ -1143,7 +1143,7 @@ async def run_browser_apply(workflow_id: int, body: BrowserApplyInput, owner_id:
             raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
-        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+        if evaluation["eligibility"] == "ineligible":
             raise HTTPException(409, "Browser application requires an eligible or potentially eligible job.")
         risk = assess_scam_risk(job)
         if risk["risk_level"] == "high_risk":
@@ -1214,7 +1214,7 @@ async def start_workflow_browser(workflow_id: int, body: BrowserApplyInput, owne
             raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
         evaluation = evaluate_job(job, facts, _career_preferences(db, owner_id))
-        if evaluation["eligibility"] not in {"eligible", "potentially_eligible"}:
+        if evaluation["eligibility"] == "ineligible":
             raise HTTPException(409, "Browser application requires an eligible or potentially eligible job.")
         if assess_scam_risk(job)["risk_level"] == "high_risk":
             raise HTTPException(409, "Browser application blocked due to high scam-risk warnings.")
@@ -1662,7 +1662,7 @@ def queue_local_browser_task(workflow_id: int, body: LocalTaskQueueInput, owner_
         if is_excluded_employer(job.get("company")):
             raise HTTPException(409, "Capgemini is excluded by candidate policy.")
         facts = fact_map(_candidate_facts(db, owner_id))
-        if evaluate_job(job, facts, _career_preferences(db, owner_id))["eligibility"] not in {"eligible", "potentially_eligible"}:
+        if evaluate_job(job, facts, _career_preferences(db, owner_id))["eligibility"] == "ineligible":
             raise HTTPException(409, "Job is not eligible.")
         portal_url = str(job.get("application_url") or job.get("posting_url") or "").strip()
         profile = db.execute(text("SELECT id,display_name FROM candidate_profiles WHERE id=1")).mappings().first()

@@ -73,7 +73,7 @@ def test_task_resolution_records_review_but_not_fact_verification(client):
 def test_manual_official_target_vacancy_round_trips_into_evidence_backed_materials(client):
     url = "https://careers.cognizant.com/india-en/jobs/20000399273/technology-operations-engineer/"
     detail = (
-        "Technology Operations Engineer. Experience: 4 - 7 years. Required Skills: Arista SDWAN and Cisco Firewall. "
+        "Technology Operations Engineer. Experience: 2 - 4 years. Required Skills: Arista SDWAN and Cisco Firewall. "
         "Nice to have skills: Medical Devices. Operate enterprise network infrastructures using Arista SDWAN and Cisco Firewall."
     )
     body = {"company":"Cognizant", "url":url, "title":"Technology Operations Engineer",
@@ -152,10 +152,10 @@ def test_deterministic_eligibility_uses_verified_years_only(client):
         job_id = db.execute(text("SELECT id FROM jobs WHERE external_id='fixture-northstar-01'")).scalar_one()
         db.execute(text("UPDATE jobs SET experience='3+ years',description='Minimum 3 years of experience with product operations.' WHERE id=:id"), {"id": job_id})
     result = client.get("/api/jobs?q=Northstar").json()["items"][0]["eligibility"]
-    assert result["eligibility"] == "potentially_eligible"
+    assert result["eligibility"] == "eligible"
     assert result["experience_gap_years"] == 2.0
     assert "gap warning" in (result["experience_gap_warning"] or "").lower()
-    assert "Explicit minimum: 3 years" in result["reasons"][0]
+    assert "Lowest stated experience threshold: 3 years" in result["reasons"][0]
 
 
 def test_prompt_injection_in_job_content_is_not_treated_as_authority(client):

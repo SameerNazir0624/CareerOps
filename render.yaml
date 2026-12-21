@@ -23,3 +23,18 @@ services:
         sync: false
       - key: OPENROUTER_API_KEY
         sync: false
+
+  - type: cron
+    name: careerops-autonomous-discovery
+    runtime: python
+    plan: free
+    schedule: "0 */6 * * *"
+    buildCommand: pip install -r backend/requirements.txt
+    startCommand: PYTHONPATH=backend python -m careerops.autonomous_pipeline
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.8
+      - key: CAREEROPS_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false

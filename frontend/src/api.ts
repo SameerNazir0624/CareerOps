@@ -101,7 +101,7 @@ export const api = {
   reviewCareerFact: (id:number,status:'verified'|'rejected',correction?:string) => request(`/candidate-knowledge/facts/${id}/review`,{method:'PATCH',body:JSON.stringify({status,...(correction?{correction}:{})})}),
   bulkReviewCareerFacts: (payload:{action:'accept_high_confidence'|'verify'|'reject';fact_ids?:number[];edits?:{fact_id:number;correction:string}[]}) => request<{updated_count:number;updated_profile_fields:string[];overview:KnowledgeBaseData['overview'];facts:KnowledgeFact[]}>('/candidate-knowledge/facts/bulk-review',{method:'POST',body:JSON.stringify(payload)}),
   resolveCareerConflict: (id:number,value:{fact_id?:number;correction?:string;resolution_note?:string}) => request(`/candidate-knowledge/conflicts/${id}/resolve`,{method:'POST',body:JSON.stringify(value)}),
-  updateCareerPreferences: (preferences:Partial<CareerPreferences>) => request<CareerPreferences>('/candidate-knowledge/preferences',{method:'PUT',body:JSON.stringify(preferences)}),
+  updateCareerPreferences: (preferences:Partial<Omit<CareerPreferences,'updated_at'>>) => request<CareerPreferences>('/candidate-knowledge/preferences',{method:'PUT',body:JSON.stringify(preferences)}),
   applications: (q = '') => request<{ items: Application[]; count: number }>(`/applications?q=${encodeURIComponent(q)}`),
   applicationWorkflows: () => request<{items:ApplicationWorkflow[];count:number}>('/application-workflows'),
   createWorkflow: (value:{job_id?:number;linkedin_job_id?:number;notes?:string}) => request<ApplicationWorkflow & {created:boolean}>('/application-workflows',{method:'POST',body:JSON.stringify(value)}),

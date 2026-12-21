@@ -123,41 +123,28 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
         reasons.append("No explicit minimum experience requirement could be parsed safely.")
     elif exp_evidence:
         evidence.append({"requirement": "experience", "text": exp_evidence, "source": "job description"})
+        requirement = f"Lowest stated experience threshold: {low:g} years" + (f" (stated range up to {high:g} years)" if high is not None else "")
+        if low <= MAX_ALLOWED_MIN_EXPERIENCE:
+            reasons.append(f"{requirement}. Allowed under the 0-3 year lowest-threshold policy.")
+        else:
+            experience_gap_warning = f"Excluded by lowest-threshold policy: minimum {low:g} years exceeds 3 years."
+            reasons.append(f"{requirement}. {experience_gap_warning}")
+            failed.append("years_experience")
+        # Informational gap note if candidate years are known (never changes eligibility!)
         if years_fact and years_fact.get("verification_status") == "verified":
             try:
                 actual = float(years_fact["value"])
-                label = "candidate self-report marked verified" if years_fact.get("source") == "candidate_self_report" else "verified candidate fact"
-                # The upper end of a stated range is descriptive, not an
-                # automatic disqualifier for a more experienced candidate.
-                meets = actual >= low
-                requirement = f"Explicit minimum: {low:g} years" + (f" (stated range up to {high:g} years)" if high is not None else "")
-                reasons.append(f"{requirement}. Candidate has {actual:g} years ({label}).")
-                if not meets:
+                if actual < low:
                     experience_gap_years = round(low - actual, 2)
                     if low <= MAX_ALLOWED_MIN_EXPERIENCE:
                         experience_gap_warning = (
                             f"Experience gap warning: below stated minimum by {experience_gap_years:g} year(s) "
                             f"(role states {low:g} years minimum; candidate has {actual:g} years). "
-                            "Allowed for review/preparation under the <=3-year minimum policy."
+                            "Proceeding under the 0-3 year lowest-threshold policy (never rounded up)."
                         )
                         reasons.append(experience_gap_warning)
-                        unknown_hard = True
-                    else:
-                        experience_gap_warning = (
-                            f"Excluded by experience policy: minimum {low:g} years exceeds the 3-year allowed ceiling "
-                            f"(candidate has {actual:g} years; gap of {experience_gap_years:g} year(s))."
-                        )
-                        reasons.append(experience_gap_warning)
-                        failed.append("years_experience")
             except (ValueError, TypeError):
-                reasons.append("Experience requirement found, but the stored candidate value is not numeric.")
-                missing.append("years_experience")
-                unknown_hard = True
-        else:
-            requirement = f"Explicit minimum: {low:g} years" + (f" (stated range up to {high:g} years)" if high is not None else "")
-            reasons.append(f"{requirement}. Verified candidate experience is missing.")
-            missing.append("years_experience")
-            unknown_hard = True
+                pass
 
     mandatory = required_skills(job)
     preferred = preferred_skills(job)
@@ -173,12 +160,10 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
         for skill in mandatory:
             evidence.append({"requirement": "mandatory skill", "text": skill, "source": "job description"})
         if not skills_fact or skills_fact.get("verification_status") != "verified":
-            reasons.append("Mandatory skills are listed, but verified candidate skills are missing.")
+            reasons.append("Mandatory skills are listed, but verified candidate skills are missing (informational only; does not block preparation).")
             missing.append("skills")
-            unknown_hard = True
         elif missing_skills:
-            reasons.append("Verified candidate skills do not include all explicitly mandatory skills: " + ", ".join(missing_skills) + ".")
-            failed.append("skills")
+            reasons.append("Skills gap (informational only; does not block preparation): " + ", ".join(missing_skills) + ".")
         else:
             reasons.append("All explicitly mandatory skills match the verified candidate skills.")
     if preferred:
@@ -194,7 +179,7 @@ def evaluate_job(job: dict[str, Any], facts: dict[str, dict[str, Any]], career_p
             missing.append("work_authorization")
             unknown_hard = True
 
-    has_hard_requirement = low is not None or ambiguous_exp or bool(mandatory) or bool(AUTH_REQUIREMENT.search(text))
+    has_hard_requirement = low is not None or ambiguous_exp
     eligibility = "ineligible" if failed else "unknown" if ambiguous_exp or not has_hard_requirement else "potentially_eligible" if unknown_hard else "eligible"
     preferences = career_preferences or {}
     role_targets = [str(value) for value in (preferences.get("primary_roles", []) + preferences.get("secondary_roles", [])) if isinstance(value, str)]

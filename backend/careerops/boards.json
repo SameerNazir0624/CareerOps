@@ -88,6 +88,15 @@
       "website": "https://www.amazon.jobs",
       "careers_url": "https://www.amazon.jobs/en/",
       "identifier_source_url": "https://www.amazon.jobs/en/search.json"
+    },
+    {
+      "provider": "lever",
+      "board_id": "nium",
+      "region": "global",
+      "company": "Nium",
+      "website": "https://www.nium.com",
+      "careers_url": "https://jobs.lever.co/nium",
+      "identifier_source_url": "https://jobs.lever.co/nium"
     }
   ]
 }
